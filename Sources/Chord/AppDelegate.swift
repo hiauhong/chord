@@ -219,9 +219,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         let authorized = tap != nil
         button.attributedTitle = Self.menuBarTitle(authorized ? "⌘⁴" : "⌘⁴⚠️")
-        button.toolTip = authorized
-            ? "Chord：辅助功能已授权，快捷键可用"
-            : "Chord：还缺辅助功能权限，快捷键不会生效 —— 点开菜单选「配置…」去授权"
+        // 有意**不设** toolTip：菜单栏图标的悬浮提示在 macOS 上会残留——点开菜单后
+        // 它还挂在那排图标下面。⚠️ 本身就是要说的那句话，细节在「配置…」窗顶部。
     }
 
     // MARK: 权限
