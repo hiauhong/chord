@@ -92,6 +92,6 @@ MIT，见 [LICENSE](LICENSE)。
 - 设计参考 [Thor](https://github.com/gbammc/Thor)（MIT, Alvin Zhu）：配置字段的形状、快捷键字符串的写法、拖动排序的索引算法。本项目不 fork Thor，代码自行实现。
 - 「这次是不是登录项拉起来的」用的是 Apple [Launch Apple Event Constants] 里的 `keyAELaunchedAsLogInItem`。
 - 排查：`build/Chord.app/Contents/MacOS/Chord --status` 会打印 Chord 眼里的运行状态（权限、最后一次切换走了哪条路）。
-- 这个项目是 **vibe coding** 出来的：架构、取舍与验收由人定，代码由人和 AI 结对写。上面几张截图也是它自己渲染的（`--render-window` / `--render-hud`）。
+- 这个项目是 **vibe coding** 出来的：架构、取舍与验收由人定，代码由人和 AI 结对写。上面几张截图也是它自己渲染的（`--render-window --light` / `--render-hud`）。
 
 [Launch Apple Event Constants]: https://developer.apple.com/documentation/coreservices/apple_events/1556410-launch_apple_event_constants

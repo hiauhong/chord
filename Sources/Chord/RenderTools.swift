@@ -93,20 +93,33 @@ func runRenderWindowAndExit() -> Never {
         controller.selectRowForDiagnostics(row - 1)
     }
 
-    // 离屏窗口的外观要显式跟随系统，否则控件和表格会各用一套（浅色按钮配白字）。
-    window.appearance = application.effectiveAppearance
-    content.layoutSubtreeIfNeeded()
+    // 默认跟随系统（诊断要看真实外观——深色模式的问题不能被"强制浅色"藏掉）。
+    // 出文档图时加 `--light`：README 里的 HUD 截图是浅色，深浅混着读起来很怪。
+    let appearance = arguments.contains("--light")
+        ? (NSAppearance(named: .aqua) ?? application.effectiveAppearance)
+        : application.effectiveAppearance
+    application.appearance = appearance
+    window.appearance = appearance
+
+    // 渲的是**整个窗口**（含标题栏），不是只有 contentView。
+    //
+    // 只截内容区的话，图里看不出这是一个 macOS 窗口：没有标题栏、没有红绿灯、
+    // 也看不到窗口标题（2026-10-25 用户反馈）。contentView 的 superview 就是
+    // 窗口的 frame view（带标题栏那一层），cacheDisplay 会连同标题栏和按钮一起画。
+    let frameView = content.superview ?? content
+    frameView.layoutSubtreeIfNeeded()
     window.displayIfNeeded()
+    frameView.displayIfNeeded()
 
     // 配置窗用 cacheDisplay 而不是 layer.render：后者不画非 layer-backed 的
     // AppKit 控件（底部按钮渲出来是空白框），cacheDisplay 走的是真实的 draw 路径。
-    guard renderViewByCachingDisplay(content, path: path) else {
+    guard renderViewByCachingDisplay(frameView, path: path) else {
         print("渲染失败。")
         exit(1)
     }
 
     print("已渲染：\(path)")
-    print("  尺寸 \(Int(content.bounds.width))x\(Int(content.bounds.height))，2 倍输出")
+    print("  尺寸 \(Int(frameView.bounds.width))x\(Int(frameView.bounds.height))，2 倍输出")
     print("  表格选中行：\(controller.selectedRowDescription)")
     print("  组数：\(ConfigStore.shared.groups.count)")
     exit(0)
