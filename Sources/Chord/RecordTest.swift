@@ -10,6 +10,10 @@ import Cocoa
 /// 录制逻辑是纯逻辑（不吃辅助功能权限），所以可以这样直接驱动。
 /// 用临时配置文件，不碰真实配置。
 func runRecordTestAndExit() -> Never {
+    exit(runRecordTest())
+}
+
+private func runRecordTest() -> Int32 {
     var failures = 0
     var passed = 0
     func check(_ name: String, _ condition: Bool, _ detail: String = "") {
@@ -62,7 +66,7 @@ func runRecordTestAndExit() -> Never {
     // 场景一：把 ⌘4 那组误按成 ⌘5，改成 ⌘3
     guard let targetID = id(ofShortcut: "⌘4") else {
         print("初始配置不对，测试无法继续。")
-        exit(1)
+        return 1
     }
     let targetRow = store.groups.firstIndex { $0.id == targetID } ?? 0
     controller.beginRecording(row: targetRow)
@@ -116,17 +120,35 @@ func runRecordTestAndExit() -> Never {
     // 全是 ⌘N 时列窄；录进一个三键的 ⌥⌘4，列和窗口最小宽度都要跟着长。
     let narrowColumn = controller.shortcutColumnWidth
     let narrowMin = controller.window?.minSize.width ?? 0
+    let narrowWindow = controller.window?.frame.width ?? 0
+    controller.isHotkeyTapAvailable = { false }
+    controller.refreshPermissionBanner()
+    controller.window?.contentView?.layoutSubtreeIfNeeded()
+    check("显示权限提示时窗宽仍贴合表格",
+          controller.window?.frame.width == narrowWindow && narrowWindow == narrowMin)
+    controller.isHotkeyTapAvailable = { true }
+    controller.refreshPermissionBanner()
+    check("只有 ⌘ 加数字时，快捷键列比原来的 88pt 下限窄", narrowColumn < 88,
+          "实际 \(narrowColumn)")
     let row4 = store.groups.firstIndex { $0.id == targetID } ?? 0
     controller.beginRecording(row: row4)
     _ = controller.consumeWhileRecording(keyDown(kVK_ANSI_4, [.option, .command]))
     _ = controller.consumeWhileRecording(releaseModifiers())                  // 松手 → 提交
     let wideColumn = controller.shortcutColumnWidth
     let wideMin = controller.window?.minSize.width ?? 0
+    let wideWindow = controller.window?.frame.width ?? 0
     check("录进 ⌥⌘4 后快捷键列变宽", wideColumn > narrowColumn,
           "\(narrowColumn) → \(wideColumn)")
-    check("列宽不超过上限 124", wideColumn <= 124, "实际 \(wideColumn)")
-    check("列变宽时窗口最小宽度跟着变（APP 列不让位）", wideMin > narrowMin,
-          "\(narrowMin) → \(wideMin)")
+    check("列变宽时窗口跟着变（APP 列不让位）", wideMin > narrowMin && wideWindow == wideMin,
+          "窗宽 \(narrowWindow) → \(wideWindow)，最小宽度 \(wideMin)")
+    if let boundRow = store.groups.firstIndex(where: { $0.id == targetID }) {
+        store.clearShortcut(groupAt: boundRow)
+    }
+    check("清除唯一的三键绑定后，列宽与窗口宽度收回",
+          shortcut(of: targetID) == "未绑定"
+            && controller.shortcutColumnWidth == narrowColumn
+            && controller.window?.frame.width == narrowWindow && controller.window?.minSize.width == narrowMin,
+          "列宽 \(controller.shortcutColumnWidth)，窗宽 \(controller.window?.frame.width ?? 0)")
 
     // 场景六：APP 列同样按内容自适应 —— 某个组多到 4 个 app 时，列和窗口最小宽度都要长。
     // （3 个以内是列的下限，见 appsColumnWidth 的说明，所以这里要加到 4 个。）
@@ -141,8 +163,8 @@ func runRecordTestAndExit() -> Never {
     let wideApps = controller.appsColumnWidth
     let wideAppsMin = controller.window?.minSize.width ?? 0
     check("加到 4 个 app 后 APP 列变宽", wideApps > narrowApps, "\(narrowApps) → \(wideApps)")
-    check("APP 列变宽时窗口最小宽度跟着变", wideAppsMin > narrowAppsMin,
-          "\(narrowAppsMin) → \(wideAppsMin)")
+    check("APP 列变宽时窗口跟着变", wideAppsMin > narrowAppsMin && controller.window?.frame.width == wideAppsMin,
+          "\(narrowAppsMin) → \(wideAppsMin)，窗宽 \(controller.window?.frame.width ?? 0)")
 
     // 场景七：**关窗必须结束录制**。
     //
@@ -165,8 +187,27 @@ func runRecordTestAndExit() -> Never {
     check("重开录制时旧待定值不会被提交", store.groups[0].shortcutLabel == beforeClose,
           "期望 \(beforeClose)，实际 \(store.groups[0].shortcutLabel)")
 
+    // 场景八：按实际行数和权限提示调整窗高，屏幕放得下时应完整显示最后一组。
+    let shortHeight = controller.window?.frame.height ?? 0
+    let addedGroups = (0..<3).map { _ in store.addGroup().id }
+    let tallHeight = controller.window?.frame.height ?? 0
+    check("添加组后窗口增高", tallHeight > shortHeight, "\(shortHeight) → \(tallHeight)")
+    controller.isHotkeyTapAvailable = { false }
+    controller.refreshPermissionBanner()
+    let bannerHeight = controller.window?.frame.height ?? 0
+    let screenHeight = (controller.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? .infinity
+    check("六组和权限提示同时可见，或窗高达到屏幕上限",
+          bannerHeight >= tallHeight && bannerHeight <= screenHeight
+            && (controller.fitsAllGroups || bannerHeight == screenHeight),
+          "窗高 \(bannerHeight)，屏幕可用高度 \(screenHeight)")
+    controller.isHotkeyTapAvailable = { true }
+    controller.refreshPermissionBanner()
+    check("隐藏权限提示后恢复列表所需高度", controller.window?.frame.height == tallHeight)
+    addedGroups.forEach { store.removeGroup(id: $0) }
+    check("移除新增组后窗口收回", controller.window?.frame.height == shortHeight)
+
     print("")
     print("最终：" + store.groups.map { $0.shortcutLabel }.joined(separator: " "))
     print(failures == 0 ? "全部通过：\(passed) 项" : "有 \(failures) 项未通过（通过 \(passed) 项）")
-    exit(failures == 0 ? 0 : 1)
+    return failures == 0 ? 0 : 1
 }

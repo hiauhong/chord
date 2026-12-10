@@ -73,18 +73,9 @@ func runRenderWindowAndExit() -> Never {
     // 于是"渲一张图看看"就改掉了用户自己的窗口大小。
     window.setFrameAutosaveName("")
 
-    // 渲染的是**授权后**的样子：CLI 进程本身没有辅助功能权限，不显式声明就会渲染成
-    // 带那条橙色提示条的版本 —— 而用户看到的是没有提示条的版本，宽度也不一样（提示条比
-    // 窗口的最小宽度还宽，会把内容撑宽十几点）。
+    // 渲染的是**授权后**的样子：隐藏 CLI 进程默认显示的权限提示条。
     controller.isHotkeyTapAvailable = { true }
     controller.reload()
-
-    // **按默认尺寸渲**：用户此刻的窗口大小可能被上一次量尺寸污染过，
-    // 拿它渲出来的图不能代表"默认长什么样"（踩过：433 宽，还写回了 autosave）。
-    window.setContentSize(NSSize(width: SettingsWindowController.defaultWidth(
-        apps: ConfigStore.shared.groups, columnWidth: SettingsWindowController.shortcutColumnWidth(
-            for: ConfigStore.shared.groups)),
-                                 height: 500))
 
     // `--select N`：先选中第 N 行（1 起）再渲染。表格默认不选中任何行，
     // 不选的话"选中行的底色"根本不会出现在图里——改那个颜色时就无从核对。

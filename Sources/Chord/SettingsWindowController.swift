@@ -147,6 +147,11 @@ final class AppChipView: NSView, NSDraggingSource {
         background.layer?.borderWidth = isMissing ? 1 : 0
         background.layer?.borderColor = isMissing ? NSColor.systemRed.cgColor : NSColor.separatorColor.cgColor
 
+        // 只有"失效"才在视觉上降权（最暗 + 红框）：那是点下去会静默失败的状态，必须看得出来。
+        // 「未运行」以前也调暗到 0.55，但那条信息 tooltip 里已经写了，调暗只是让整行
+        // 看起来像"半禁用"——用户会以为点不动。2026-12-10 按用户要求去掉。
+        alphaValue = isMissing ? 0.3 : 1.0
+
         if isMissing {
             toolTip = "\(app.displayName)（已失效：路径不存在 —— \(app.path)）"
         } else {
@@ -155,11 +160,6 @@ final class AppChipView: NSView, NSDraggingSource {
         }
     }
 
-    /// 三种状态在视觉上分开：失效（最暗 + 红框）／未运行（暗）／运行中（正常）。
-    /// HUD 上也要用这个区分「激活」与「启动」。
-    func refreshRunningState() {
-        alphaValue = isMissing ? 0.3 : ((app?.isRunning ?? false) ? 1.0 : 0.55)
-    }
 
     // MARK: 悬停显示删除角标
 
@@ -416,8 +416,11 @@ final class HotkeyRecorderButton: NSButton {
     ///
     /// 曾经是固定的 132：为了"⌃⌥⌘F12 这类**四键**组合的默认档也放得下"，
     /// 结果常规的 ⌘1（49pt）只用掉三分之一，列右边空出一大片。
-    static func width(forShortcutWidth shortcutWidth: CGFloat) -> CGFloat {
-        min(106, max(70, shortcutWidth + 20))
+    static func width(for shortcut: String?) -> CGFloat {
+        let keycapsWidth = shortcut.map {
+            Keycaps.size(of: Keycaps.tokens(of: $0), style: Keycaps.Style()).width
+        } ?? 0
+        return min(106, max(70, keycapsWidth + 20))
     }
 
     /// 宽度约束留着，好在 `configure` 里按这一行的快捷键调整。
@@ -434,7 +437,7 @@ final class HotkeyRecorderButton: NSButton {
         button.setButtonType(.momentaryChange)
         button.font = .systemFont(ofSize: 12, weight: .medium)
         button.translatesAutoresizingMaskIntoConstraints = false
-        let width = button.widthAnchor.constraint(equalToConstant: Self.width(forShortcutWidth: 0))
+        let width = button.widthAnchor.constraint(equalToConstant: Self.width(for: nil))
         width.isActive = true
         button.widthConstraint = width
         button.heightAnchor.constraint(equalToConstant: 30).isActive = true
@@ -447,9 +450,7 @@ final class HotkeyRecorderButton: NSButton {
         // 宽度跟着**这一行的快捷键**走：⌘1 的悬停底色就只包住 ⌘1，不再拖一整条空底色。
         // 放在这里而不是让 cell 调用，是为了只有一处决定宽度 —— --render-recorder
         // 也是走 show()，渲出来的宽度才和真表格一致。
-        setWidth(Self.width(forShortcutWidth: shortcut.map {
-            Keycaps.size(of: Keycaps.tokens(of: $0), style: Keycaps.Style()).width
-        } ?? 0))
+        setWidth(Self.width(for: shortcut))
         refreshTitle()
     }
 
@@ -711,6 +712,8 @@ final class AddAppButton: NSButton {
 /// 左列：这一组的快捷键。
 final class ShortcutCellView: NSTableCellView {
 
+    static let recorderLeadingOffset: CGFloat = 2 - HotkeyRecorderButton.keycapInset
+
     let recorder = HotkeyRecorderButton.make()
     var onRecord: (() -> Void)?
     var onClearShortcut: (() -> Void)?
@@ -731,7 +734,7 @@ final class ShortcutCellView: NSTableCellView {
         layer?.masksToBounds = false
 
         NSLayoutConstraint.activate([
-            recorder.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2 - HotkeyRecorderButton.keycapInset),
+            recorder.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.recorderLeadingOffset),
             recorder.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -811,7 +814,6 @@ final class AppsCellView: NSTableCellView {
         for (index, app) in group.apps.enumerated() {
             let chip = AppChipView()
             chip.configure(app: app, groupID: group.id, index: index)
-            chip.refreshRunningState()
             chip.onRemove = { [weak self] in self?.onRemoveApp?(index) }
             strip.addArrangedSubview(chip)
         }
@@ -898,20 +900,10 @@ final class PermissionBannerView: NSView {
         icon.contentTintColor = .systemOrange
         icon.setContentHuggingPriority(.required, for: .horizontal)
 
-        let title = NSTextField(labelWithString: "需要辅助功能权限，快捷键才会生效")
+        let title = NSTextField(wrappingLabelWithString: "需要辅助功能权限")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
-
-        // 第二句专门覆盖"明明勾选了却没用"：重新构建后签名变了，旧条目会失效
-        let detail = NSTextField(wrappingLabelWithString:
-            "在系统设置里勾选 Chord。已经勾选却没生效？删掉那一条再重新添加。授权后这里会自动消失。")
-        detail.font = .systemFont(ofSize: 11)
-        detail.textColor = .secondaryLabelColor
-        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let texts = NSStackView(views: [title, detail])
-        texts.orientation = .vertical
-        texts.alignment = .leading
-        texts.spacing = 2
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let button = NSButton(title: "去授权", target: self, action: #selector(authorizeTapped))
         button.bezelStyle = .rounded
@@ -919,8 +911,9 @@ final class PermissionBannerView: NSView {
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let row = NSStackView(views: [icon, texts, button])
+        let row = NSStackView(views: [icon, title, button])
         row.orientation = .horizontal
+        row.distribution = .fill
         row.alignment = .centerY
         row.spacing = 10
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -1032,21 +1025,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     // MARK: 宽度（都按内容算，不写死常数）
 
-    /// 一个组合的键帽排出来有多宽（未绑定 = 0）。
-    static func shortcutWidth(of group: GroupConfig) -> CGFloat {
-        guard group.hasRequiredModifier else { return 0 }
-        return Keycaps.size(of: Keycaps.tokens(of: group.shortcutLabel), style: Keycaps.Style()).width
-    }
-
-    /// 快捷键列的宽度：按**当前配置里最宽的那个快捷键**定。
-    ///
-    /// 上下限：88 是下限（未绑定态的「点击录制」和那几行提示要放得下）；
-    /// 124 是上限（三键组合里最宽的 ⌥⌘F12 / ⌥⌘Esc = 87pt 加上左右边距正好）；
-    /// 更长的组合不再撑列，交给 `keycapTiers` 逐级缩小。
-    /// 于是"只绑了 ⌘1..⌘5"的配置不会为 ⌃⌥⇧⌘F12 白留一整段宽度。
+    /// 按当前最宽的录制按钮算列宽。按钮自身已包含键帽内边距，右侧再留 11pt。
     static func shortcutColumnWidth(for groups: [GroupConfig]) -> CGFloat {
-        let widest = groups.map { shortcutWidth(of: $0) }.max() ?? 0
-        return min(124, max(88, widest + 38))
+        let widest = groups.lazy.map { group in
+            HotkeyRecorderButton.width(for: group.hasRequiredModifier ? group.shortcutLabel : nil)
+        }.max() ?? HotkeyRecorderButton.width(for: nil)
+        return ceil(ShortcutCellView.recorderLeadingOffset + widest + 11)
     }
 
     /// APP 列的宽度：按**最长那一行**实际需要的宽度算，不是按"每个 app 48pt"估。
@@ -1088,9 +1072,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         // v6：同上（列宽改为按配置自适应，421 → 355）。
         // v7：同上（APP 列也按内容算，窗口 355 → 359）。
         window.setFrameAutosaveName(Self.frameAutosaveName)
-        // 最小宽度 = 默认宽度：再窄下去图标条会被压缩（实测 380pt 时条宽 133、
-        // 350pt 时 107，图标肉眼可见被挤扁），那比"窗口不能更窄"更糟。
-        window.minSize = NSSize(width: defaultWidth, height: 240)
         self.init(window: window)
         // 录制态的出口**必须包含"窗没了"**：录制中的每个 keyDown/keyUp/修饰键事件
         // 都会被全局吞掉（见 consumeWhileRecording），而它原先只有 Esc / 松手提交 /
@@ -1126,10 +1107,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 
         let shortcutColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("shortcut"))
         shortcutColumn.title = "快捷键"
-        // 列宽按**配置里最宽的那个快捷键**定（reload 里会随配置变化重算）。
-        // 按钮比 cell 左边缘探出 7pt（让键帽与列名对齐），右边留 11pt 余量。
+        // 列宽随配置变化重算，下限按空配置所需的录制按钮宽度取值。
+        shortcutColumn.minWidth = Self.shortcutColumnWidth(for: [])
         shortcutColumn.width = Self.shortcutColumnWidth(for: store.groups)
-        shortcutColumn.minWidth = 88
         shortcutColumn.maxWidth = 200
         shortcutColumn.resizingMask = []
         tableView.addTableColumn(shortcutColumn)
@@ -1225,10 +1205,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             removeGroupButton.widthAnchor.constraint(equalTo: addGroupButton.widthAnchor),
         ])
 
-        // 提示条的约束单独建：授权后它要**整组停用**，光 isHidden 不够 ——
-        // AppKit 里隐藏的普通子视图照样参与布局，它那条「标题 + 去授权按钮」的宽度要求
-        // 会把窗口撑宽 74pt（实测 359 → 433，而且这个尺寸还会被 autosave 记下来，
-        // 看起来就像"APP 列右边怎么又空了一大块"）。
+        // 授权后停用提示条的约束，表格重新贴到窗口顶部。
         permissionBannerConstraints = [
             permissionBanner.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
             permissionBanner.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
@@ -1273,22 +1250,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         }
     }
 
-    /// 配置一变就把两列的宽度重算一遍：快捷键列跟着"最宽的那个快捷键"收放，
-    /// 窗口的最小宽度跟着走。
-    ///
-    /// 列变宽时必须**把窗口也撑宽**（而不是让 APP 列让位）：APP 列窄下去图标会被挤扁，
-    /// 那比"窗口悄悄长了一点"糟得多。列变窄时不动窗口——用户可能自己拖过尺寸。
+    /// 首次打开或所需宽度改变时，把窗框贴合两列内容。保留窗框的高度和位置。
     private func refreshWidths() {
-        guard let window, let shortcutColumn = tableView.tableColumns.first else { return }
+        guard let window, let shortcutColumn = tableView.tableColumns.first,
+              let appsColumn = tableView.tableColumns.last else { return }
         let columnWidth = Self.shortcutColumnWidth(for: store.groups)
         shortcutColumn.width = columnWidth
-        tableView.tableColumns.last?.width = Self.appsColumnWidth(for: store.groups)
+        appsColumn.minWidth = Self.appsColumnWidth(for: store.groups)
 
         let needed = Self.defaultWidth(apps: store.groups, columnWidth: columnWidth)
-        window.minSize = NSSize(width: needed, height: 240)
-        if window.frame.width < needed {
-            window.setContentSize(NSSize(width: needed, height: window.frame.height))
+        if window.minSize.width != needed {
+            window.minSize = NSSize(width: needed, height: 240)
+            var frame = window.frame
+            frame.size.width = needed
+            window.setFrame(frame, display: true)
         }
+        // APP 列占满表格的剩余宽度，手动拉宽或刷新时也不会出现空白表头。
+        tableView.sizeLastColumnToFit()
     }
 
     /// 按 tap 是否可用显示/隐藏权限提示条。AppDelegate 在授权状态变化时调用。
@@ -1300,6 +1278,43 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         permissionBannerConstraints.forEach { $0.isActive = needsPermission }
         scrollTopToBanner.isActive = needsPermission
         scrollTopToContent.isActive = !needsPermission
+        fitWindowHeight()
+    }
+
+    private func fitWindowHeight() {
+        guard let window, scrollView != nil, let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+
+        // 从可滚动区域的实际高度扣出标题栏、权限提示、表头和底部按钮占用的空间。
+        let frame = window.frame
+        let listHeight: CGFloat
+        if tableView.numberOfRows == 0 {
+            // 空提示在卡片中间，留出表头的高度，避免文字与表头重叠。
+            listHeight = emptyLabel.frame.height + (tableView.headerView?.bounds.height ?? 0) + 16
+        } else {
+            // 表格的固有高度包含末行下方的系统留白，单看最后一行会漏算这段滚动距离。
+            listHeight = tableView.intrinsicContentSize.height
+        }
+        let fittedHeight = max(window.minSize.height, ceil(frame.height - listViewportHeight + listHeight))
+        let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame
+        let height = min(fittedHeight, visibleFrame?.height ?? fittedHeight)
+        guard height != frame.height else { return }
+
+        // 尽量保持窗口顶边的位置，向下放不下时再把窗口往上移。
+        var y = frame.maxY - height
+        if let visibleFrame {
+            y = min(max(y, visibleFrame.minY), visibleFrame.maxY - height)
+        }
+        window.setFrame(NSRect(x: frame.minX, y: y, width: frame.width, height: height), display: true)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        fitWindowHeight()
+    }
+
+    private var listViewportHeight: CGFloat {
+        let clip = scrollView.contentView
+        return clip.bounds.height - clip.contentInsets.top - clip.contentInsets.bottom
     }
 
     /// 诊断用：快捷键列现在有多宽（自适应逻辑要能被机械核对，见 --record-test）。
@@ -1307,6 +1322,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     /// 诊断用：APP 列现在有多宽（同上）。
     var appsColumnWidth: CGFloat { tableView.tableColumns.last?.width ?? 0 }
+
+    /// 诊断用：列表内容和系统留白是否都能放进视口。
+    var fitsAllGroups: Bool {
+        window?.contentView?.layoutSubtreeIfNeeded()
+        return listViewportHeight >= tableView.intrinsicContentSize.height
+    }
 
     /// 诊断用：表格当前选中的是哪一行。
     var selectedRowDescription: String {        let row = tableView?.selectedRow ?? -1

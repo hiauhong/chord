@@ -181,30 +181,92 @@ enum SpaceBridge {
         }
     }
 
-    static func desktopMap(of pid: pid_t) -> DesktopMap {
-        var map = DesktopMap()
-        guard symbols != nil else { return map }
-        let displays = displaySpaces()
-        guard !displays.isEmpty else { return map }
-
-        let screens = WindowEnumerator.orderedScreens()
+    /// 一次枚举要用的 SkyLight 快照：显示器/桌面列表 + 该 app 的候选窗口及其桌面集合。
+    ///
+    /// 为什么要这一层：`desktopMap` 和 `hiddenGroups` 各自都会跑一遍
+    /// `CGWindowListCopyWindowInfo(.optionAll)`（全系统约 300 个窗口）并对每个候选窗口
+    /// 问一次 `spaces(ofWindow:)`。热键路径上这两段实测占 8~16ms，是枚举耗时的大头。
+    /// 合成一次快照后，全量枚举和逐窗口询问都只做一遍。
+    struct Snapshot {
+        var displays: [DisplaySpaces] = []
+        var screens: [NSScreen] = []
         var identifierByScreen: [Int: String] = [:]
-        for (index, screen) in screens.enumerated() {
-            if let identifier = displayIdentifier(of: screen) { identifierByScreen[index] = identifier }
+        var windows: [(frame: NSRect, spaces: [UInt64])] = []
+    }
+
+    /// 窗口 → 它所在的桌面集合。**按 windowID 缓存**。
+    ///
+    /// 为什么要缓存：一次枚举里要对每个候选窗口问一次 CGS，而 Chrome 实测有 33 个
+    /// layer-0 窗口（真正是"窗口"的只有 4 个），一次按键就 33 次跨进程调用、约 7ms。
+    /// 这些答案在**桌面切换之前不会变**，而桌面切换我们本来就在监听
+    /// （`activeSpaceDidChange` 会调 `invalidateSpaceCache`）。
+    ///
+    /// 失效方式取"整表清空"而不是 TTL：窗口在桌面之间移动一定会伴随空间切换，
+    /// 清整表既够用又不会留下"某一条过期"这种难查的状态。
+    private static var spacesByWindow: [UInt32: [UInt64]] = [:]
+    private static let spacesLock = NSLock()
+
+    static func invalidateSpaceCache() {
+        spacesLock.lock()
+        let count = spacesByWindow.count
+        spacesByWindow.removeAll(keepingCapacity: true)
+        spacesLock.unlock()
+        if count > 0 { AppStatus.log("空间变化 → 清空窗口桌面缓存（\(count) 条）") }
+    }
+
+    private static func cachedSpaces(ofWindow id: UInt32) -> [UInt64] {
+        spacesLock.lock()
+        if let hit = spacesByWindow[id] { spacesLock.unlock(); return hit }
+        spacesLock.unlock()
+
+        let fresh = spaces(ofWindow: id)
+        // 查不到的也记（空数组），否则每个辅助窗口每次都要再问一遍。
+        spacesLock.lock()
+        if spacesByWindow.count > 512 { spacesByWindow.removeAll(keepingCapacity: true) }
+        spacesByWindow[id] = fresh
+        spacesLock.unlock()
+        return fresh
+    }
+
+    static func snapshot(of pid: pid_t) -> Snapshot {
+        var snapshot = Snapshot()
+        guard symbols != nil else { return snapshot }
+        let displays = displaySpaces()
+        guard !displays.isEmpty else { return snapshot }
+
+        snapshot.displays = displays
+        snapshot.screens = WindowEnumerator.orderedScreens()
+        for (index, screen) in snapshot.screens.enumerated() {
+            if let identifier = displayIdentifier(of: screen) {
+                snapshot.identifierByScreen[index] = identifier
+            }
         }
-        for (screenIndex, identifier) in identifierByScreen {
-            guard let display = displays.first(where: { $0.identifier == identifier }),
+        snapshot.windows = candidateWindows(of: pid).map { window in
+            (window.frame, cachedSpaces(ofWindow: window.id))
+        }
+        return snapshot
+    }
+
+    static func desktopMap(of pid: pid_t) -> DesktopMap {
+        desktopMap(from: snapshot(of: pid))
+    }
+
+    static func desktopMap(from snapshot: Snapshot) -> DesktopMap {
+        var map = DesktopMap()
+        guard !snapshot.displays.isEmpty else { return map }
+
+        for (screenIndex, identifier) in snapshot.identifierByScreen {
+            guard let display = snapshot.displays.first(where: { $0.identifier == identifier }),
                   let index = display.spaces.firstIndex(of: display.currentSpace) else { continue }
             map.currentIndexByScreen[screenIndex] = index + 1
         }
 
-        for window in candidateWindows(of: pid) {
-            guard let screenIndex = WindowEnumerator.screenIndex(for: window.frame, in: screens),
-                  let identifier = identifierByScreen[screenIndex],
-                  let display = displays.first(where: { $0.identifier == identifier })
+        for window in snapshot.windows {
+            guard let screenIndex = WindowEnumerator.screenIndex(for: window.frame, in: snapshot.screens),
+                  let identifier = snapshot.identifierByScreen[screenIndex],
+                  let display = snapshot.displays.first(where: { $0.identifier == identifier })
             else { continue }
-            let windowSpaces = spaces(ofWindow: window.id)
-            guard let target = display.spaces.first(where: { windowSpaces.contains($0) }),
+            guard let target = display.spaces.first(where: { window.spaces.contains($0) }),
                   let index = display.spaces.firstIndex(of: target) else { continue }
             map.windows.append((window.frame, screenIndex, index + 1))
         }
@@ -224,42 +286,36 @@ enum SpaceBridge {
     /// 只统计"像个正经窗口"的：CG 层 0、alpha 不为 0、尺寸够大。CGWindowList 会把
     /// 一堆 1×1 的辅助窗口也算进来（实测 Chrome 有 33 个层 0 窗口，其中正经窗口只有 4 个）。
     static func hiddenGroups(of pid: pid_t, excluding knownFrames: [NSRect] = []) -> [HiddenGroup] {
-        guard symbols != nil else { return [] }
-        let displays = displaySpaces()
-        guard !displays.isEmpty else { return [] }
+        hiddenGroups(in: snapshot(of: pid), excluding: knownFrames)
+    }
 
-        // 每块屏的屏幕序号 → 显示器标识（占位行要落到和真窗口同一列里）
-        var identifierByScreen: [Int: String] = [:]
-        let screens = WindowEnumerator.orderedScreens()
-        for (index, screen) in screens.enumerated() {
-            if let identifier = displayIdentifier(of: screen) { identifierByScreen[index] = identifier }
-        }
+    static func hiddenGroups(in snapshot: Snapshot, excluding knownFrames: [NSRect] = []) -> [HiddenGroup] {
+        guard !snapshot.displays.isEmpty else { return [] }
 
         var counts: [String: [UInt64: Int]] = [:]      // 显示器标识 → 桌面 → 窗口数
         var screenOf: [String: Int] = [:]
-        for window in candidateWindows(of: pid) {
+        for window in snapshot.windows {
             // 已经列出来的窗口跳过（差几点的容差：两边各自从窗口服务器取，可能有亚像素差）
             if knownFrames.contains(where: { abs($0.minX - window.frame.minX) < 2
                                           && abs($0.minY - window.frame.minY) < 2
                                           && abs($0.width - window.frame.width) < 2
                                           && abs($0.height - window.frame.height) < 2 }) { continue }
-            let windowSpaces = spaces(ofWindow: window.id)
-            guard !windowSpaces.isEmpty else { continue }
+            guard !window.spaces.isEmpty else { continue }
             // 落在哪块屏：用窗口位置判（和真窗口分列用的是同一套）
-            guard let screenIndex = WindowEnumerator.screenIndex(for: window.frame, in: screens),
-                  let identifier = identifierByScreen[screenIndex],
-                  let display = displays.first(where: { $0.identifier == identifier })
+            guard let screenIndex = WindowEnumerator.screenIndex(for: window.frame, in: snapshot.screens),
+                  let identifier = snapshot.identifierByScreen[screenIndex],
+                  let display = snapshot.displays.first(where: { $0.identifier == identifier })
             else { continue }
             // 有一个桌面是当前桌面 → AX 看得见，不是"别的桌面"
-            guard !windowSpaces.contains(display.currentSpace) else { continue }
+            guard !window.spaces.contains(display.currentSpace) else { continue }
             // 目标桌面取"这块屏的桌面列表里"最靠前的那个（跨屏窗口的其它桌面不算）
-            let target = display.spaces.first { windowSpaces.contains($0) } ?? windowSpaces[0]
+            let target = display.spaces.first { window.spaces.contains($0) } ?? window.spaces[0]
             counts[identifier, default: [:]][target, default: 0] += 1
             screenOf[identifier] = screenIndex
         }
 
         return counts.flatMap { identifier, bySpace -> [HiddenGroup] in
-            let display = displays.first { $0.identifier == identifier }
+            let display = snapshot.displays.first { $0.identifier == identifier }
             return bySpace.map { space, count in
                 HiddenGroup(displayIdentifier: identifier,
                             spaceID: space,
@@ -279,6 +335,10 @@ enum SpaceBridge {
     private static func candidateWindows(of pid: pid_t) -> [CandidateWindow] {
         let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements],
                                              kCGNullWindowID) as? [[String: Any]] ?? []
+        // 主屏高度在**循环外**算一次。以前它写在 compactMap 里，于是全系统 ~300 个窗口
+        // 每个都调一遍 `NSScreen.screens`——那是个不便宜的调用，实测这段占了枚举的大头。
+        let primaryHeight = NSScreen.screens.first { $0.frame.origin == .zero }?.frame.height
+            ?? NSScreen.screens.first?.frame.height ?? 0
         return list.compactMap { window in
             guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
                   (window[kCGWindowLayer as String] as? Int) == 0,
@@ -290,8 +350,6 @@ enum SpaceBridge {
                   width >= 240, height >= 160
             else { return nil }
             // Quartz 坐标（左上原点）→ AppKit 坐标（左下原点）
-            let primaryHeight = NSScreen.screens.first { $0.frame.origin == .zero }?.frame.height
-                ?? NSScreen.screens.first?.frame.height ?? 0
             let frame = NSRect(x: x, y: primaryHeight - y - height, width: width, height: height)
             return CandidateWindow(id: id, frame: frame)
         }

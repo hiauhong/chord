@@ -3,12 +3,26 @@ import Cocoa
 
 // MARK: - 配置的机械验证
 
+/// 读配置失败时**拒绝写回**——`--normalize-config` 与 `--seed-config` 共用。
+///
+/// `load()` 的语义是「坏文件先备份、内存里留空配置」，这对 GUI 是对的
+/// （至少能起来、能让用户看见提示），但对这两个会立刻 `save()` 的命令是灾难：
+/// 读失败 → 空配置 → 写回，原文件就没了。备份虽然还在，但命令会打印「已规范化 / 已写入」，
+/// 那是**错的**。所以直接挡住，把备份路径指给用户。
+private func refuseIfConfigLoadFailed(_ store: ConfigStore) {
+    guard let backup = store.loadFailureBackupURL else { return }
+    print("配置读取失败，原文件已备份到：\(backup.path)")
+    print("拒绝写回：现在写回会把原文件覆盖成空配置。修好原文件或从备份恢复后再跑。")
+    exit(1)
+}
+
 /// `--normalize-config`：读进来再写回去，相当于配置的 gofmt。
 ///
 /// 用途有两个：一是把旧格式（keyCode + modifiers 数字）迁移成可手写的 `shortcut` 字符串；
 /// 二是验证写回是否**规范化**——例如手写的 `"shift+cmd+4"` 应被写成 `"cmd+shift+4"`。
 func runNormalizeConfigAndExit() -> Never {
     let store = ConfigStore()
+    refuseIfConfigLoadFailed(store)
     let before = (try? String(contentsOf: store.fileURL, encoding: .utf8)) ?? ""
     guard store.save() else {
         print("写回失败，见系统日志。")
@@ -47,8 +61,7 @@ func runUIMetricsAndExit() -> Never {
         forKey: "NSWindow Frame \(window.frameAutosaveName)")
     window.setFrameAutosaveName("")
 
-    // `--authorized`：按"已授权"的样子量（提示条不显示）。CLI 进程自己没权限，
-    // 不显式声明量到的就是带提示条的版本 —— 而那个版本会宽 70 多 pt。
+    // `--authorized`：按"已授权"的样子量（提示条不显示）。CLI 默认量带提示条的版本。
     if CommandLine.arguments.contains("--authorized") {
         controller.isHotkeyTapAvailable = { true }
         controller.reload()
@@ -495,6 +508,7 @@ func runDumpConfigAndExit() -> Never {
 /// 故意不覆盖已有配置：这是个开发辅助，不该有毁掉真实配置的能力。
 func runSeedConfigAndExit() -> Never {
     let store = ConfigStore()
+    refuseIfConfigLoadFailed(store)
     guard store.groups.isEmpty else {
         print("已有 \(store.groups.count) 组配置，跳过 seed（不覆盖）。")
         exit(0)

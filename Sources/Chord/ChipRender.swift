@@ -17,7 +17,7 @@ func runRenderChipAndExit() -> Never {
                       "/Applications/Safari.app",
                       "/System/Applications/Notes.app",
                       "/System/Applications/Calculator.app"]
-    let apps = candidates.filter { FileManager.default.fileExists(atPath: $0) }.prefix(3).map { path in
+    var apps = candidates.filter { FileManager.default.fileExists(atPath: $0) }.prefix(3).map { path in
         AppRef(path: path,
                displayName: FileManager.default.displayName(atPath: path)
                   .replacingOccurrences(of: ".app", with: ""))
@@ -26,6 +26,9 @@ func runRenderChipAndExit() -> Never {
         print("找不到任何可用的 app 用来渲染。")
         exit(1)
     }
+    // 再补一个**故意不存在**的：失效态（0.3 + 红框）只在 app 被删/改名时出现，
+    // 平时根本看不到，只能靠这张诊断图核对它长什么样、有没有被裁。
+    apps.append(AppRef(path: "/Applications/NotInstalled.app", displayName: "已删除的 App"))
 
     let group = GroupConfig(keyCode: 21, modifiers: [.command], apps: Array(apps))
     let cellSize = NSSize(width: 340, height: 60)   // 与配置窗的 rowHeight 一致

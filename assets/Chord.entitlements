@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      项目没有 Developer ID、只用本地证书签名。Hardened Runtime 默认启用
+      Library Validation，会拒绝加载签名身份不同的 Sparkle.framework
+      （它由 Sparkle 项目签名，我们再签一次后仍需要这个豁免）。
+      不公证、不上架，这条只影响“能不能加载自带框架”。
+    -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

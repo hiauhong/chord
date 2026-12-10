@@ -1,4 +1,5 @@
 import Cocoa
+import Sparkle
 
 /// 应用装配：菜单栏、全 app 唯一的 CGEventTap、窗口管理、事件路由。
 ///
@@ -8,20 +9,35 @@ import Cocoa
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem?
+    private var statusWarningOverlay: StatusWarningOverlay?
     /// 菜单里的「开机自启」，用来反映/切换状态（勾选态跟系统实际状态走）。
     private var launchAtLoginItem: NSMenuItem?
     private var settings: SettingsWindowController?
+    /// 自动更新。必须强引用：控制器释放了，定时检查也就停了。
+    /// 检查开关与频率由 Info.plist 的 SUEnableAutomaticChecks 控制（默认每天一次）。
+    private var updaterController: SPUStandardUpdaterController?
     /// 未授权期间每秒回查一次；授权一到就启动 tap、收起提示条。
     private var permissionPoll: Timer?
     /// 系统授权弹窗每个进程只会出现一次，之后「去授权」改为直接打开设置面板。
-    private var didRequestPrompt = false
 
     /// 全 app 唯一的 CGEventTap：录制与组切换共用它，
     /// 因此「能录进去的组合」和「能触发的组合」语义天然一致。
     private var tap: HotkeyTap?
 
     // 切换
-    private let switcher = GroupSwitcher()
+    /// 最近一次窗口枚举的分段耗时。热键路径的诊断，只在 `enterGroup` 里读。
+    private var lastEnumerationStages: WindowEnumerator.StageTimings?
+
+    /// 注入 windowProvider 而不是用默认值，为了把分段耗时带出来——
+    /// 否则只知道"这一下 17ms"，不知道这 17ms 花在哪一段。
+    private lazy var switcher: GroupSwitcher = GroupSwitcher { [weak self] app in
+        var stages = WindowEnumerator.StageTimings()
+        let windows = withUnsafeMutablePointer(to: &stages) { pointer in
+            WindowEnumerator.windowsIfAvailable(of: app, timings: pointer) ?? []
+        }
+        self?.lastEnumerationStages = stages
+        return windows
+    }
     private let hud = SwitcherHUD()
     /// 这一轮切换所属的修饰键，用于判断"和弦是否被打破"。
     private var activeModifiers: NSEvent.ModifierFlags = []
@@ -62,6 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppStatus.log(AppStatus.environmentSummary())
+        // 菜单栏 app 没有设置项入口，自动更新就走 Sparkle 标准流程：
+        // 后台按 SUEnableAutomaticChecks 定时查，查到后弹窗让用户确认安装。
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: nil,
+            userDriverDelegate: nil)
         buildMenuBar()
         startHotkeyTap()
         refreshMenuBar()
@@ -122,6 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { _ in
+                // 桌面变了 → 窗口的桌面归属可能变了，缓存作废（这是唯一的失效时机）。
+                SpaceBridge.invalidateSpaceCache()
                 let now = configuredApps()
                 DispatchQueue.global(qos: .utility).async {
                     WindowEnumerator.refreshSeenWindows(for: now)
@@ -175,22 +199,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     ///
     /// 16pt / −1.5pt 是在本机菜单栏（30pt 高）上量出来的：⌘ 墨迹 12×11.5pt，
     /// 中心正好落在正中（18pt 时墨迹 13.5pt、顶出 22pt 画布，也太满）。
-    private static let menuBarFontSize: CGFloat = 16
-    private static let menuBarBaselineOffset: CGFloat = -1.5
-
-    /// 菜单栏标题。字号与基线都要靠属性串带上，所以建栏与刷状态灯两处都得走这里
-    /// （写 `button.title` 会把属性丢掉）。只给字体与基线、不给前景色：
-    /// 颜色仍由按钮自己决定，才跟得上明暗壁纸与高亮态。
-    private static func menuBarTitle(_ text: String) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: menuBarFontSize),
-            .baselineOffset: menuBarBaselineOffset,
-        ])
-    }
-
     private func buildMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.attributedTitle = Self.menuBarTitle("⌘⁴")
+        // 图标由 refreshMenuBar() 统一上（文字渲成位图 + 未授权时的 ⚠️ 角标）
         let menu = NSMenu()
         // 菜单只放用户用得上的东西。自检、窗口顺序诊断是开发工具：
         // 前者走命令行 `--self-test`，后者启动时自动写文件，都不占菜单。
@@ -201,6 +212,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         launchAtLogin.state = LaunchAtLogin.isEnabled ? .on : .off
         launchAtLoginItem = launchAtLogin
         menu.addItem(launchAtLogin)
+
+        menu.addItem(.separator())
+        let checkUpdates = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
+        checkUpdates.target = self
+        menu.addItem(checkUpdates)
 
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -218,22 +234,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshMenuBar() {
         guard let button = statusItem?.button else { return }
         let authorized = tap != nil
-        button.attributedTitle = Self.menuBarTitle(authorized ? "⌘⁴" : "⌘⁴⚠️")
+        // 主图标交给系统上色，权限警告作为独立彩色角标。
+        button.attributedTitle = NSAttributedString(string: "")
+        let image = MenuBarIcon.template()
+        button.image = image
+        button.imagePosition = .imageOnly
+        if !authorized {
+            let overlay = statusWarningOverlay ?? StatusWarningOverlay(frame: button.bounds)
+            overlay.iconSize = image.size
+            overlay.frame = button.bounds
+            overlay.autoresizingMask = [.width, .height]
+            if overlay.superview == nil { button.addSubview(overlay) }
+            overlay.needsDisplay = true
+            statusWarningOverlay = overlay
+        } else {
+            statusWarningOverlay?.removeFromSuperview()
+            statusWarningOverlay = nil
+        }
         // 有意**不设** toolTip：菜单栏图标的悬浮提示在 macOS 上会残留——点开菜单后
         // 它还挂在那排图标下面。⚠️ 本身就是要说的那句话，细节在「配置…」窗顶部。
     }
 
     // MARK: 权限
 
-    /// 「去授权」：第一次触发系统弹窗（顺带把 Chord 登记进辅助功能列表），
-    /// 之后弹窗不会再出现，只能直接打开设置面板。
+    /// 「去授权」：流程与另外两个菜单栏 app（midpaste / TextSync）一致，见 `PermissionGuide`。
+    /// 先解释（弹窗写清三步），再触发系统弹窗（顺带把 Chord 登记进列表），
+    /// 最后打开系统设置、并在访达里选中 Chord.app——用户拖进去即可。
     private func requestAccessibility() {
-        if !didRequestPrompt {
-            didRequestPrompt = true
-            Accessibility.requestPrompt()
-        } else {
-            Accessibility.openSettingsPane()
-        }
+        guard PermissionGuide.confirm(
+            appName: "Chord",
+            reason: "它要替你把按键切到别的 app，必须先被允许「控制这台电脑」。"
+        ) else { return }
+
+        // 有意**不**触发系统那个「…想要控制这台电脑」的弹窗（2026-10-27 用户：连着两个
+        // 弹窗太吵）。登记本来就不靠它：把 .app 拖进辅助功能列表，系统会当场登记。
+        // 想加回系统引导的话，调 `Accessibility.requestPrompt()` 即可——那会多一个弹窗。
+        Accessibility.openSettingsPane()
+        PermissionGuide.reveal()
         watchForPermissionIfNeeded()
     }
 
@@ -285,6 +322,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 手动检查更新。自动检查由 Sparkle 按 Info.plist 的 SUEnableAutomaticChecks
+    /// 在后台做；这里只是给用户一个「现在就看」的入口。
+    @objc private func checkForUpdates() {
+        guard let updater = updaterController?.updater else {
+            AppStatus.log("更新器还没初始化，忽略检查更新")
+            return
+        }
+        AppStatus.log("手动检查更新")
+        updater.checkForUpdates()
+    }
+
     /// 把每个组里每个 app 的窗口顺序（含屏号/坐标/焦点）写到文件。
     ///
     /// 调用点：**启动后自动跑一次**（菜单项已移除）。为什么必须让 app 自己写：
@@ -292,11 +340,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 自动跑意味着不必人工去点菜单——依赖人操作会把诊断卡在别人手上。
     private func writeWindowOrderDump() {
         var lines = [AppStatus.environmentSummary(), ""]
+        // 顺手量一遍枚举耗时：这条路径和热键走的是同一个 `windows(of:)`，
+        // 而热键那边每按一次就会跑一到两遍。启动时量一次，不用等人按键。
+        // 每个 app 量 3 次：第一次是"冷"的（AX 元素还没进本地缓存），后两次是稳定值。
+        // 只看单次会被 10ms 级的抖动骗到——热键那条路更像"冷"的那次。
+        let repetitions = 3
+        var samples: [(app: AppRef, cold: Double, warm: Double)] = []
         for group in ConfigStore.shared.groups {
             lines.append("组 \(group.shortcutLabel)（\(group.apps.count) 个 app）")
             for app in group.apps {
                 lines.append("  \(app.displayName)  运行中=\(app.isRunning)")
-                for line in WindowEnumerator.describeOrder(of: app) {
+                var order: [String] = []
+                var timings: [Double] = []
+                for _ in 0..<repetitions {
+                    let startedAt = DispatchTime.now().uptimeNanoseconds
+                    order = WindowEnumerator.describeOrder(of: app)
+                    timings.append(Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000)
+                }
+                if app.isRunning, let cold = timings.first {
+                    let warm = timings.sorted()[timings.count / 2]
+                    samples.append((app, cold, warm))
+                }
+                for line in order {
                     lines.append("    " + line)
                 }
             }
@@ -304,6 +369,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         AppStatus.writeWindowOrder(lines.joined(separator: "\n") + "\n")
         AppStatus.log("已写入窗口顺序诊断（\(ConfigStore.shared.groups.count) 个组）")
+        if let slowestCold = samples.max(by: { $0.cold < $1.cold }) {
+            let coldTotal = samples.reduce(0) { $0 + $1.cold }
+            let warmTotal = samples.reduce(0) { $0 + $1.warm }
+            AppStatus.log(String(
+                format: "窗口枚举（各 %d 次）：%d 个在跑的 app 冷 %.1fms / 稳 %.1fms，"
+                    + "平均 %.1f/%.1fms，最慢 %@ 冷 %.1fms",
+                repetitions, samples.count, coldTotal, warmTotal,
+                coldTotal / Double(samples.count), warmTotal / Double(samples.count),
+                slowestCold.app.displayName, slowestCold.cold))
+
+            // 分项：把同一份枚举再跑一遍，这次让它把每段的耗时填出来。
+            var stages = WindowEnumerator.StageTimings()
+            withUnsafeMutablePointer(to: &stages) { pointer in
+                _ = WindowEnumerator.windowsIfAvailable(of: slowestCold.app, timings: pointer)
+            }
+            AppStatus.log(String(
+                format: "  分项（%@，缓存 %d 个）：AX列表 %.1f / 存活检查 %.1f / 桌面映射 %.1f"
+                    + " / 逐窗口 %.1f / 占位行 %.1f / 排序 %.1f ms",
+                slowestCold.app.displayName, stages.cacheCount,
+                stages.axList, stages.cacheAlive, stages.desktopMap,
+                stages.perWindow, stages.placeholders, stages.sort))
+        }
     }
 
     // MARK: 窗口
@@ -375,6 +462,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 切换
 
     private func enterGroup(_ group: GroupConfig) {
+        // 埋点：这一段**跑在 CGEventTap 回调里**，单 app 组还会在这里同步做一次 AX 枚举。
+        // 它有多长，就代表热键被阻塞了多久——所以每次进组都记下来，别靠感觉。
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        enterStartedAt = startedAt
+        lastEnumerationStages = nil
+
         guard let state = switcher.enter(group: group) else {
             NSSound.beep()          // 空组：按了什么都不会发生，给个声音
             return
@@ -383,9 +476,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activeKeyCode = group.keyCode
         scheduleHUD(state)
         // 记一笔进入状态：我看不见 HUD，但可以从日志判断交互走到哪一步了。
+        var detail = "耗时=\(Self.milliseconds(since: startedAt))ms"
+        if let stages = lastEnumerationStages {
+            detail += String(
+                format: "（AX列表 %.1f / 存活 %.1f / 桌面 %.1f / 逐窗口 %.1f / 占位 %.1f / 排序 %.1f）",
+                stages.axList, stages.cacheAlive, stages.desktopMap,
+                stages.perWindow, stages.placeholders, stages.sort)
+        }
         AppStatus.log("进入组 \(group.shortcutLabel) apps=\(state.apps.count) "
                       + "层=\(state.layer == .windows ? "windows" : "apps") "
-                      + "窗口=\(state.windows.count) 高亮=\(state.layerIndex + 1)/\(state.layerCount)")
+                      + "窗口=\(state.windows.count) 高亮=\(state.layerIndex + 1)/\(state.layerCount) "
+                      + detail)
+    }
+
+    /// 热键路径的耗时埋点。`--status` 里直接能看到真实数字。
+    ///
+    /// 量的是**按键回调里同步花掉的时间**：这才是"手速跟不上"的来源
+    /// （AX 是跨进程 IPC，慢的 app 会把它拖到几十上百毫秒）。
+    private var enterStartedAt: UInt64?
+
+    private static func milliseconds(since start: UInt64) -> String {
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        return String(format: "%.1f", elapsed)
     }
 
     /// 延迟显示浮层。
@@ -397,14 +509,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudShowTimer?.invalidate()
         hudShowTimer = nil
 
-        if state.apps.count == 1, WindowEnumerator.windows(of: state.apps[0]).count <= 1 {
+        // 单 app 组：`enter` 内部**已经** drillDown 枚举过一次了。
+        // `layer == .apps` 就说明那次枚举发现窗口 ≤1（drillDown 只在 >1 时才切到窗口层），
+        // 所以这里不必再查一遍——以前每按一次键都会因此多跑一次完整 AX 枚举
+        // （实测最慢的 app 一次 19ms，等于把按键阻塞时间翻倍）。
+        if state.apps.count == 1, state.layer == .apps {
             return
         }
 
-        let timer = Timer(timeInterval: 0.15, repeats: false) { [weak self] _ in
+        let expected: TimeInterval = 0.15
+        let timer = Timer(timeInterval: expected, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.hudShowTimer = nil
             if let current = self.switcher.state { self.hud.show(current) }
+            // 只记异常：150ms 是设计值，超出的部分才是"主线程被别的活占住了"。
+            if let start = self.enterStartedAt {
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                let late = elapsed - expected * 1000
+                if late > 50 {
+                    AppStatus.log("浮层比设计值晚了 \(String(format: "%.0f", late))ms —— 主线程被占")
+                }
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         hudShowTimer = timer
@@ -424,10 +549,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func commitSwitching() {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
         dismissHUD()
         let action = switcher.commit()
         activeModifiers = []
         activeKeyCode = 0
+        enterStartedAt = nil
         guard let action else { return }
 
         // 记下**实际走了哪条路**：「切过去跟没切一样」是屏幕上看不见的症状，
@@ -439,12 +566,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .raiseWindow(let app, let window):
             outcome = WindowEnumerator.activate(app, raising: window)
         }
-        AppStatus.log("提交切换 action=\(action) 结果=\(outcome.rawValue)")
+        AppStatus.log("提交切换 action=\(action) 结果=\(outcome.rawValue) "
+                      + "耗时=\(Self.milliseconds(since: startedAt))ms")
     }
 
     private func cancelSwitching() {
         dismissHUD()
         switcher.cancel()
+        enterStartedAt = nil
         activeModifiers = []
         activeKeyCode = 0
     }
@@ -478,7 +607,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cancelSwitching()
             return true
         case 125:                                   // ↓ 下钻到窗口层
-            if switcher.drillDown() != nil { showHUDNow() }
+            let startedAt = DispatchTime.now().uptimeNanoseconds
+            if switcher.drillDown() != nil {
+                showHUDNow()
+                AppStatus.log("下钻 窗口=\(switcher.state?.windows.count ?? 0) "
+                              + "耗时=\(Self.milliseconds(since: startedAt))ms")
+            }
             return true
         case 126:                                   // ↑ 回 app 层
             if switcher.drillUp() != nil { showHUDNow() }

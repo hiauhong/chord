@@ -167,7 +167,8 @@ enum KeyLabel {
         if modifiers.contains(.option) { text += "⌥" }
         if modifiers.contains(.shift) { text += "⇧" }
         if modifiers.contains(.command) { text += "⌘" }
-        guard keyCode != 0 else { return text }
+        // keyCode 0 是 A 键；只有"两个都空"才是未绑定（和 ShortcutCodec.string 同一判据）。
+        guard keyCode != 0 || !modifiers.isEmpty else { return text }
         return text + ShortcutCodec.displayName(for: keyCode)
     }
 }

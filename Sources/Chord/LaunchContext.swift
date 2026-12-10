@@ -70,13 +70,23 @@ enum LaunchContext {
 
     /// 这一次启动的来源。每次现算：事件可能比第一次读它的时候更早/更晚落定。
     static var origin: Origin {
-        if let forced = forcedOrigin { return forced }
-        // ① 权威信号：事件说了算
-        if appleEventOrigin == .loginItem { return .loginItem }
-        // ② 兜底：没事件、或事件说不是，但进程就是在开机后几十秒内起来的
-        let timed = timingOrigin
-        if timed == .loginItem { return .loginItem }
-        return appleEventOrigin ?? timed
+        resolve(forced: forcedOrigin, appleEvent: appleEventOrigin, secondsSinceBoot: secondsSinceBoot)
+    }
+
+    /// **纯判定**：三条信号 → 来源。
+    ///
+    /// 抽出来是为了能穷举（`--property-test`）。这里最容易错的不是"算错"，而是
+    /// 某条组合下**静默走了不该走的支**——开机自启弹窗、或双击不弹。
+    /// 判定顺序就是文档里那两条：强制 > 权威事件 > 时序兜底，信号之间是 **OR**。
+    ///
+    /// 注意 `secondsSinceBoot == nil`（拿不到 launchDate）与 `> 90` 不同：
+    /// 前者证不了任何一侧，只能靠事件；两者都没有时是 `.unknown`（按手动处理）。
+    static func resolve(forced: Origin?, appleEvent: Origin?, secondsSinceBoot: TimeInterval?) -> Origin {
+        if let forced { return forced }
+        if appleEvent == .loginItem { return .loginItem }
+        // ② 兜底：进程在开机后几十秒内起来 → 算登录项拉的（哪怕事件说不是）
+        if let secondsSinceBoot, secondsSinceBoot <= loginWindow { return .loginItem }
+        return appleEvent ?? (secondsSinceBoot == nil ? .unknown : .manual)
     }
 
     static var launchedByLoginItem: Bool { origin == .loginItem }
@@ -94,11 +104,6 @@ enum LaunchContext {
     private static var secondsSinceBoot: TimeInterval? {
         guard let launchDate = NSRunningApplication.current.launchDate else { return nil }
         return launchDate.timeIntervalSince1970 - bootWallClock
-    }
-
-    private static var timingOrigin: Origin {
-        guard let elapsed = secondsSinceBoot else { return .unknown }
-        return elapsed <= loginWindow ? .loginItem : .manual
     }
 
     /// 开机的墙钟时刻 = 现在 − 含睡眠的开机时长。

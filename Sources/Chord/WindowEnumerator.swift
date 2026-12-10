@@ -50,30 +50,63 @@ enum WindowEnumerator {
     /// 区分「读不到」和「读到了、确实是空的」是必要的：窗口全关的 app 属于后者，
     /// 只有后者才该补一发 reopen（见 `activate`）；前者连 app 现在什么状态都不知道，
     /// 乱开窗是越权。
-    static func windowsIfAvailable(of app: AppRef) -> [WindowInfo]? {
+    /// 一次枚举的分段耗时。只由启动诊断（`--window-order` 那次）填，生产路径传 nil。
+    ///
+    /// 存在的理由：光看总耗时只能猜"哪里慢"。实测 Chrome 冷启动 20.6ms 里，
+    /// AX 列表、桌面映射、占位行加起来才 6ms——剩下 14ms 必须量出来而不是想象。
+    struct StageTimings {
+        var axList: Double = 0
+        var cacheAlive: Double = 0
+        var desktopMap: Double = 0
+        var perWindow: Double = 0
+        var placeholders: Double = 0
+        var sort: Double = 0
+        var cacheCount: Int = 0
+
+        var total: Double { axList + cacheAlive + desktopMap + perWindow + placeholders + sort }
+    }
+
+    private static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+    private static func ms(_ since: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - since) / 1_000_000
+    }
+
+    static func windowsIfAvailable(of app: AppRef,
+                                   timings: UnsafeMutablePointer<StageTimings>? = nil) -> [WindowInfo]? {
         guard let bundleID = app.bundleIdentifier,
               let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         else { return nil }
 
         let appElement = AXUIElementCreateApplication(running.processIdentifier)
 
+        var mark = now()
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
               let fresh = value as? [AXUIElement]
         else { return nil }
+        timings?.pointee.axList += ms(mark)
 
         // 把"以前见过、这次不在列表里"的窗口补回来（它们通常在别的桌面，见 seen 的说明）。
+        mark = now()
+        let cached = cachedWindows(bundleID: bundleID)
+        timings?.pointee.cacheCount = cached.count
         let merged = mergeCache(fresh: fresh,
-                                cached: cachedWindows(bundleID: bundleID),
+                                cached: cached,
                                 same: { CFEqual($0, $1) },
                                 alive: { isWindow($0) })
         storeCache(merged.cache, bundleID: bundleID)
+        timings?.pointee.cacheAlive += ms(mark)
 
         let screens = orderedScreens()
         // 桌面序号：当前桌面上的窗口直接就是"这块屏的第几个桌面"；别的桌面上的（缓存捞回来的）
         // 得按位置去问 CG —— AX 元素换不出 CGWindowID。
-        let desktopMap = SpaceBridge.desktopMap(of: running.processIdentifier)
+        // 一次快照，桌面映射和占位行共用——它们以前各自跑一遍全系统窗口枚举。
+        mark = now()
+        let space = SpaceBridge.snapshot(of: running.processIdentifier)
+        timings?.pointee.desktopMap += ms(mark)
+        let desktopMap = SpaceBridge.desktopMap(from: space)
 
+        mark = now()
         let infos = merged.shown.compactMap { element -> WindowInfo? in
             // 只要标准窗口。否则助手窗口／浮层（实测飞书有个 WatermarkWidget、
             // 尺寸和屏幕一样大）也会混进切换列表，那些根本不是能"切过去"的东西。
@@ -83,14 +116,27 @@ enum WindowEnumerator {
             // **app 元素自己**当成窗口返回若干个 —— role 是 AXApplication、subrole 为空、
             // 标题是 app 名、frame 全 0。旧判断放行空 subrole，于是浮层里会出现
             // 三行一模一样的「Chrome」。按 role 卡掉，坏的时候列表为空，而不是一堆假的。
-            guard isWindow(element) else { return nil }
-            let subrole = string(element, kAXSubroleAttribute)
+            // 这 8 个属性**一次拿完**。以前每个都单独走一次
+            // `AXUIElementCopyAttributeValue`——那是跨进程 IPC，一个窗口就是 7~8 次往返，
+            // 实测它是枚举耗时的大头（Chrome 10 个窗口 = 80 次 IPC）。
+            let values = multipleValues(element, [
+                kAXRoleAttribute,
+                kAXSubroleAttribute,
+                kAXTitleAttribute,
+                kAXMinimizedAttribute,
+                kAXFocusedAttribute,
+                kAXMainAttribute,
+                kAXPositionAttribute,
+                kAXSizeAttribute,
+            ])
+            guard let role = values[0] as? String, role == kAXWindowRole as String else { return nil }
+            let subrole = values[1] as? String ?? ""
             if !subrole.isEmpty, subrole != (kAXStandardWindowSubrole as String) { return nil }
 
-            let title = string(element, kAXTitleAttribute)
-            let minimized = boolean(element, kAXMinimizedAttribute)
-            let focused = boolean(element, kAXFocusedAttribute) || boolean(element, kAXMainAttribute)
-            let frame = appKitFrame(of: element)
+            let title = values[2] as? String ?? ""
+            let minimized = values[3] as? Bool ?? false
+            let focused = (values[4] as? Bool ?? false) || (values[5] as? Bool ?? false)
+            let frame = appKitFrame(position: axisPoint(values[6]), size: axisSize(values[7]))
             let screen = screenIndex(for: frame, in: screens)
             let onOtherSpace = !fresh.contains { CFEqual($0, element) }
             return WindowInfo(title: title.isEmpty ? "（无标题窗口）" : title,
@@ -109,21 +155,29 @@ enum WindowEnumerator {
                               hidden: nil)
         }
 
+        timings?.pointee.perWindow += ms(mark)
+
         // 别的桌面上还有窗口？补占位行（私有接口可用时才补 —— 没有它就没法把窗口变成可选的）。
         // **占位行要一起参与排序**（它只知道自己的桌面序号），所以是"先合再排"，不是排完再追加 ——
         // 追加的话它永远在最底下，桌面的顺序就又乱了（原来就是这么错的）。
-        let hidden = placeholders(of: app, pid: running.processIdentifier, known: infos)
-        return sorted(infos + hidden)
+        mark = now()
+        let hidden = placeholders(of: app, snapshot: space, known: infos)
+        timings?.pointee.placeholders += ms(mark)
+
+        mark = now()
+        let result = sorted(infos + hidden)
+        timings?.pointee.sort += ms(mark)
+        return result
     }
 
     /// 「某块屏的第 N 个桌面上还有 M 个窗口」这样的占位行。
     ///
     /// 它们排在真窗口**后面**（`windowsIfAvailable` 是 append），但 HUD 是按屏分列渲染的，
     /// 所以看上去它们是各自那一列的最后一行 ✓。
-    private static func placeholders(of app: AppRef, pid: pid_t,
+    private static func placeholders(of app: AppRef, snapshot: SpaceBridge.Snapshot,
                                      known: [WindowInfo]) -> [WindowInfo] {
         guard SpaceBridge.isAvailable else { return [] }
-        let groups = SpaceBridge.hiddenGroups(of: pid, excluding: known.map(\.frame))
+        let groups = SpaceBridge.hiddenGroups(in: snapshot, excluding: known.map(\.frame))
         return groups.map(placeholder)
     }
 
@@ -234,9 +288,15 @@ enum WindowEnumerator {
     /// 窗口落在第几号屏幕（按从左到右的顺序）。
     /// 取**相交面积最大**的那块，所以跨屏的窗口也能有一个确定归属。
     static func screenIndex(for frame: NSRect, in screens: [NSScreen]) -> Int? {
+        screenIndex(for: frame, among: screens.map(\.frame))
+    }
+
+    /// 纯几何版本（`[NSRect]` 而不是 `[NSScreen]`，所以能用合成布局穷举）。
+    /// 归属 = **相交面积最大**的那块；面积并列时保留序号小的（严格 `>` 比较）。
+    static func screenIndex(for frame: NSRect, among screenFrames: [NSRect]) -> Int? {
         var best: (index: Int, area: CGFloat)?
-        for (index, screen) in screens.enumerated() {
-            let area = intersectionArea(screen.frame, frame)
+        for (index, screenFrame) in screenFrames.enumerated() {
+            let area = intersectionArea(screenFrame, frame)
             guard area > 0 else { continue }
             if best == nil || area > best!.area { best = (index, area) }
         }
@@ -252,7 +312,7 @@ enum WindowEnumerator {
     ///   · 竖屏上下堆叠（整屏宽的窗口）：完全不重叠，本来就该分两行。
     /// 用"纵向范围是否明显重叠"来分行，两类都对：重叠 → 同一行按左右；
     /// 不重叠 → 上下两行，上面的在前。
-    private static func arrangeInRows(_ windows: [WindowInfo]) -> [WindowInfo] {
+    static func arrangeInRows(_ windows: [WindowInfo]) -> [WindowInfo] {
         // 先按上边缘从上到下排，给分行一个确定的遍历顺序
         let byTop = windows.sorted {
             if $0.frame.maxY != $1.frame.maxY { return $0.frame.maxY > $1.frame.maxY }
@@ -326,16 +386,28 @@ enum WindowEnumerator {
     /// 而 `NSScreen.frame` 是 AppKit 坐标（原点在主屏左下角，y 向上）。
     /// 两者只差一次关于主屏高度的翻转。
     static func appKitFrame(of element: AXUIElement) -> NSRect {
-        guard let origin = point(element, kAXPositionAttribute),
-              let size = size(element, kAXSizeAttribute)
-        else { return .zero }
+        appKitFrame(position: point(element, kAXPositionAttribute),
+                    size: size(element, kAXSizeAttribute))
+    }
+
+    /// 已经拿到 position/size 的版本（批量读取那条路用，免得再读两遍）。
+    static func appKitFrame(position: CGPoint?, size: CGSize?) -> NSRect {
+        guard let origin = position, let size else { return .zero }
 
         let primaryHeight = NSScreen.screens.first { $0.frame.origin == .zero }?.frame.height
             ?? NSScreen.screens.first?.frame.height ?? 0
-        return NSRect(x: origin.x,
-                      y: primaryHeight - origin.y - size.height,
-                      width: size.width,
-                      height: size.height)
+        return appKitRect(fromQuartz: NSRect(origin: origin, size: size), primaryHeight: primaryHeight)
+    }
+
+    /// Quartz（原点在主屏左上、y 向下）→ AppKit（原点在主屏左下、y 向上）。
+    ///
+    /// 抽成纯函数是因为**测试以前自己抄了一遍这个公式**（`--screen-test` 里），
+    /// 等于断言自己的算术；现在两边都调它，测试才真的在验生产代码。
+    static func appKitRect(fromQuartz rect: NSRect, primaryHeight: CGFloat) -> NSRect {
+        NSRect(x: rect.minX,
+               y: primaryHeight - rect.minY - rect.height,
+               width: rect.width,
+               height: rect.height)
     }
 
     private static func intersectionArea(_ a: NSRect, _ b: NSRect) -> CGFloat {
@@ -344,6 +416,42 @@ enum WindowEnumerator {
     }
 
     // MARK: AX 取值
+
+    /// 一次读多个属性。不支持的属性会以 `kCFNull` 占位，这里统一折成 nil。
+    ///
+    /// 为什么必须批量：`AXUIElementCopyAttributeValue` 每次都是一趟跨进程 IPC。
+    /// 一个窗口要 7~8 个属性，10 个窗口就是 80 趟——这是窗口枚举里最贵的一段。
+    private static func multipleValues(_ element: AXUIElement,
+                                       _ attributes: [String]) -> [CFTypeRef?] {
+        var raw: CFArray?
+        let error = AXUIElementCopyMultipleAttributeValues(
+            element, attributes as CFArray,
+            AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
+        guard error == .success, let array = raw else {
+            return Array(repeating: nil, count: attributes.count)
+        }
+        let count = CFArrayGetCount(array)
+        return attributes.indices.map { index in
+            guard index < count, let pointer = CFArrayGetValueAtIndex(array, index) else { return nil }
+            let value = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
+            guard CFGetTypeID(value) != CFNullGetTypeID() else { return nil }
+            return value
+        }
+    }
+
+    private static func axisPoint(_ raw: CFTypeRef?) -> CGPoint? {
+        guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var value = CGPoint.zero
+        guard AXValueGetValue(unsafeBitCast(raw, to: AXValue.self), .cgPoint, &value) else { return nil }
+        return value
+    }
+
+    private static func axisSize(_ raw: CFTypeRef?) -> CGSize? {
+        guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var value = CGSize.zero
+        guard AXValueGetValue(unsafeBitCast(raw, to: AXValue.self), .cgSize, &value) else { return nil }
+        return value
+    }
 
     private static func string(_ element: AXUIElement, _ attribute: String) -> String {
         var value: CFTypeRef?
@@ -445,6 +553,27 @@ enum WindowEnumerator {
     /// `windowQuery` 是注入点（和 `GroupSwitcher` 的 `windowProvider` 同一个理由）：
     /// 默认走 AX；`--reopen-test` 注入一个「返回空列表」的查询，
     /// 好把 reopen 那一半单独拿出来验，不必先去关掉某个 app 的窗口。
+    /// 提交切换时要走哪条路。**纯数据**，不带元素、不产生副作用。
+    enum ActivationDecision: Equatable {
+        case launched        // app 没在运行 → 启动它
+        case raised          // 指定窗口可提 → 激活 + kAXRaise
+        case switchedSpace   // 占位行（窗口在别的桌面）→ 把那块屏切过去
+        case reopened        // 运行中、窗口**读到 0 个** → 补一发 LaunchServices reopen
+        case activated       // 运行中、有窗口或读不到窗口 → 只激活
+    }
+
+    /// 纯判定。三条输入里最容易错的是 `windowCount` 的三态：
+    /// `nil`（读不到）与 `0`（读到了、确实是空）必须分开——**只有 0 才补 reopen**，
+    /// 读不到说明连 app 什么状态都不知道，乱开窗是越权。
+    static func activationDecision(isRunning: Bool,
+                                   hasTargetWindow: Bool,
+                                   targetIsPlaceholder: Bool,
+                                   windowCount: Int?) -> ActivationDecision {
+        guard isRunning else { return .launched }
+        if hasTargetWindow { return targetIsPlaceholder ? .switchedSpace : .raised }
+        return windowCount == 0 ? .reopened : .activated
+    }
+
     @discardableResult
     static func activate(_ app: AppRef,
                          raising window: WindowInfo? = nil,
@@ -453,46 +582,55 @@ enum WindowEnumerator {
         let running = bundleID.flatMap {
             NSRunningApplication.runningApplications(withBundleIdentifier: $0).first
         }
+        // 只在"运行中、且没有指定窗口"时才问窗口数：这条查询是 AX 跨进程调用，
+        // 别的分支问它没有意义（也拖慢）。
+        let windowCount = (running != nil && window == nil) ? windowQuery(app)?.count : nil
+        let decision = activationDecision(isRunning: running != nil,
+                                          hasTargetWindow: window != nil,
+                                          targetIsPlaceholder: window?.isPlaceholder ?? false,
+                                          windowCount: windowCount)
 
-        if let running {
-            if let window {
-                // 占位行：那些窗口 AX 现在看不见（在别的桌面），提不了窗 ——
-                // 能做的是把那块屏**切过去**，切完 AX 就看得见它们了（下一次列表里就有标题）。
-                if let hidden = window.hidden {
-                    return switchToHidden(hidden, app: app, running: running)
-                }
-                running.activate(options: [.activateAllWindows])
-                // 刚激活的 app 需要一点点时间才接受 AX 请求
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
-                }
-                return .raised
+        switch decision {
+        case .switchedSpace:
+            // 占位行：那些窗口 AX 现在看不见（在别的桌面），提不了窗 ——
+            // 能做的是把那块屏**切过去**，切完 AX 就看得见它们了（下一次列表里就有标题）。
+            guard let window, let hidden = window.hidden, let running else { return .activateFailedSwitch }
+            return switchToHidden(hidden, app: app, running: running)
+
+        case .raised:
+            guard let window, let running else { return .activated }
+            running.activate(options: [.activateAllWindows])
+            // 刚激活的 app 需要一点点时间才接受 AX 请求
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
             }
+            return .raised
 
+        case .reopened:
             // 窗口全关了的 app（进程还活着，比如关掉聊天窗的微信）：
             // 光 `activate` 是**屏幕上什么都不会发生**的——它成为前台 app，
             // 但没有窗口可显示，用户以为"没切过去"。
-            // 这时补一发 LaunchServices 的 reopen，等价于在 Dock 上再点一次图标，
-            // 由 app 自己决定开哪扇窗（`applicationShouldHandleReopen`）。
-            if windowQuery(app)?.isEmpty == true {
-                reopen(app, running: running)
-                return .reopened
-            }
+            // 补一发 LaunchServices 的 reopen，等价于在 Dock 上再点一次图标。
+            guard let running else { return .activated }
+            reopen(app, running: running)
+            return .reopened
 
-            running.activate(options: [.activateAllWindows])
+        case .activated:
+            running?.activate(options: [.activateAllWindows])
             return .activated
-        }
 
-        if #available(macOS 10.15, *) {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(at: app.bundleURL, configuration: configuration) { _, error in
-                if let error { NSLog("Chord: 启动 \(app.displayName) 失败：\(error)") }
+        case .launched:
+            if #available(macOS 10.15, *) {
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                NSWorkspace.shared.openApplication(at: app.bundleURL, configuration: configuration) { _, error in
+                    if let error { NSLog("Chord: 启动 \(app.displayName) 失败：\(error)") }
+                }
+            } else {
+                NSWorkspace.shared.launchApplication(app.bundleURL.lastPathComponent)
             }
-        } else {
-            NSWorkspace.shared.launchApplication(app.bundleURL.lastPathComponent)
+            return .launched
         }
-        return .launched
     }
 
     /// 占位行被选中：把那块屏切到它那个桌面。

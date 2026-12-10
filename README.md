@@ -33,8 +33,12 @@
 
 > 要放进「应用程序」就一次放好：**之后别再挪它**——「开机自启」记的是它的位置。
 
+> **自动更新**：从 0.1.1 起，Chord 每天在后台查一次新版；有更新会弹窗，点「安装并重启应用」就完成，不用再手动下载。菜单栏里也有「检查更新…」可以立刻查。更新只替换 app 本体，配置和辅助功能授权都留在原处。
+>
+> 0.1.0 及更早的版本没有更新通道，需要手动装一次 0.1.1；之后就能自动更新了。
+
 ### 自己构建
-前提是装好 Xcode 命令行工具（终端里跑 `xcode-select --install`）：
+前提是装好 Xcode 命令行工具（终端里跑 `xcode-select --install`）。首次构建会由 SwiftPM 下载 Sparkle（约 10 MB），需要联网：
 
 ```sh
 git clone https://github.com/hiauhong/chord.git
@@ -75,7 +79,10 @@ macOS 不允许任何 app 在背后偷听键盘，所以第一次要你手动点
 }
 ```
 
-`shortcut` 写成 `cmd+4` 这样：修饰键 `ctrl` / `alt` / `shift` / `cmd`（顺序无所谓），最后跟一个键名——普通字符直接写（`4`、`k`、`/`），特殊键用 `space`、`tab`、`return`、`escape`、`left`/`right`/`up`/`down`、`delete`。空字符串 `""` 表示还没绑。
+`shortcut` 写成 `cmd+4` 这样：修饰键 `ctrl` / `alt` / `shift` / `cmd`（顺序无所谓），最后跟一个键名——普通字符直接写（`4`、`k`、`/`），特殊键用 `space`、`tab`、`return`、`escape`、`left`/`right`/`up`/`down`、`delete`，功能键用 `f1`–`f20`。空字符串 `""` 表示还没绑。
+
+> 非字母数字的键（小键盘、ISO 键之类）在配置里写成 `key<数字>` 的逃生名，例如 `cmd+key86`。
+> 想知道某个键确切的写法，录一次然后看 `--dump-config`——写错名字只会让那一组变未绑定，不会毁掉整个文件。
 
 ## 开机自启
 菜单栏图标 → 勾上「开机自启」。登录之后它会安静地待在菜单栏，**不会**弹窗口。
@@ -83,10 +90,10 @@ macOS 不允许任何 app 在背后偷听键盘，所以第一次要你手动点
 ## 已知限制 / 常见问题
 - **按了没反应**：先看菜单栏图标有没有 ⚠️——有就是权限还没给（见上面「授权」）；没有多半是组合键被别的 app 占了，或和某一组撞了，换一个。
 - **怎么彻底卸载**：先取消「开机自启」，退出 Chord，删掉 `Chord.app`；想清干净就连 `~/Library/Application Support/Chord/` 一起删（配置和日志都在那儿）。
-- **签名变了**：重新编译过、或换过签名不同的 `Chord.app` 后，系统里的旧授权会失效——按上面「授权」再来一次。
+- **签名变了**：自动更新用的是同一条签名链，不会让授权失效；但手动重新编译、或换成另一份不同签名的 `Chord.app`，系统里的旧授权会失效——按上面「授权」再来一次。
 
 ## 许可
-MIT，见 [LICENSE](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。内置的自动更新框架 [Sparkle](https://sparkle-project.org) 以 MIT 发布，许可见 [assets/Sparkle-LICENSE.txt](assets/Sparkle-LICENSE.txt)。
 
 ## 给开发者
 - 设计参考 [Thor](https://github.com/gbammc/Thor)（MIT, Alvin Zhu）：配置字段的形状、快捷键字符串的写法、拖动排序的索引算法。本项目不 fork Thor，代码自行实现。

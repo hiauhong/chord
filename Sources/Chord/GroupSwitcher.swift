@@ -64,7 +64,12 @@ final class GroupSwitcher {
 
     @discardableResult
     func enter(group: GroupConfig) -> State? {
-        guard !group.apps.isEmpty else { return nil }   // 空组无处可去
+        // 空组无处可去。**顺带清空旧状态**：返回 nil 却把上一个组留在 state 里，
+        // 会让下一次 commit 提交一个用户早已放弃的环（现在调用点不可达，但别留这个坑）。
+        guard !group.apps.isEmpty else {
+            state = nil
+            return nil
+        }
         state = State(shortcut: group.shortcutLabel,
                       layer: .apps,
                       apps: group.apps,

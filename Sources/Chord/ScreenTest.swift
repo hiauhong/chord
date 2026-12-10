@@ -43,14 +43,17 @@ func runScreenTestAndExit() -> Never {
 
     // 2. 坐标翻转：主屏自己的区域翻转后应当还是它自己
     if let primary = screens.first(where: { $0.frame.origin == .zero }) {
-        let quartzRect = CGRect(x: 0, y: 0, width: primary.frame.width, height: primary.frame.height)
-        // appKitFrame 用的是同一个公式，这里直接验它对这个已知矩形的输出
-        let flipped = NSRect(x: quartzRect.minX,
-                             y: primary.frame.height - quartzRect.minY - quartzRect.height,
-                             width: quartzRect.width,
-                             height: quartzRect.height)
-        check("主屏区域的坐标翻转是不动点", flipped == primary.frame,
-              "翻转得 \(flipped)，主屏是 \(primary.frame)")
+        // 调**生产函数**，别在这里抄一遍公式——抄了就等于断言自己的算术
+        // （这条以前就是抄的，改了生产代码它也不会红）。
+        let quartz = CGRect(x: 100, y: 50, width: 300, height: 200)
+        let flipped = WindowEnumerator.appKitRect(fromQuartz: quartz, primaryHeight: primary.frame.height)
+        let expected = NSRect(x: 100, y: primary.frame.height - 50 - 200, width: 300, height: 200)
+        check("Quartz→AppKit：y = 主屏高 − 上边 − 高", flipped == expected,
+              "翻转得 \(flipped)，应为 \(expected)")
+        let roundTrip = WindowEnumerator.appKitRect(fromQuartz: flipped, primaryHeight: primary.frame.height)
+        check("翻转两次回到原处", roundTrip == NSRect(x: quartz.minX, y: quartz.minY,
+                                                     width: quartz.width, height: quartz.height),
+              "两次翻转得 \(roundTrip)")
     } else {
         check("存在原点在 (0,0) 的主屏", false, "屏幕原点：\(screens.map { $0.frame.origin })")
     }
