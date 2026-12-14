@@ -266,8 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             reason: "它要替你把按键切到别的 app，必须先被允许「控制这台电脑」。"
         ) else { return }
 
-        // 有意**不**触发系统那个「…想要控制这台电脑」的弹窗（2026-10-27 用户：连着两个
-        // 弹窗太吵）。登记本来就不靠它：把 .app 拖进辅助功能列表，系统会当场登记。
+        // 有意**不**触发系统那个「…想要控制这台电脑」的弹窗。登记本来就不靠它：把 .app 拖进辅助功能列表，系统会当场登记。
         // 想加回系统引导的话，调 `Accessibility.requestPrompt()` 即可——那会多一个弹窗。
         Accessibility.openSettingsPane()
         PermissionGuide.reveal()

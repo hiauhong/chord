@@ -11,7 +11,7 @@
 # 为什么必须显式给 CODESIGN_IDENTITY：
 #   Sparkle 安装前会校验新包和旧包的 designated requirement 一致。ad-hoc 签名
 #   每次构建的 cdhash 都变，更新会被 Sparkle 拒绝；所以正式发布必须用同一张
-#   本地证书（当前是 Hiauhong Local Code Signing，见 guides/signing.md）。
+#   本地证书。请沿用上次发布时的签名身份。
 #
 # 发布前置条件（正式发布时）：
 #   - 工作区干净、在 main 上；gh 已登录且有 hiauhong/chord 权限

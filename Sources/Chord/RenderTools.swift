@@ -95,7 +95,7 @@ func runRenderWindowAndExit() -> Never {
     // 渲的是**整个窗口**（含标题栏），不是只有 contentView。
     //
     // 只截内容区的话，图里看不出这是一个 macOS 窗口：没有标题栏、没有红绿灯、
-    // 也看不到窗口标题（2026-10-25 用户反馈）。contentView 的 superview 就是
+    // 也看不到窗口标题。contentView 的 superview 就是
     // 窗口的 frame view（带标题栏那一层），cacheDisplay 会连同标题栏和按钮一起画。
     let frameView = content.superview ?? content
     frameView.layoutSubtreeIfNeeded()

@@ -17,8 +17,8 @@
 #   CHORD_FEED_URL=http://127.0.0.1:8765/appcast.xml \
 #   CHORD_ALLOW_HTTP_FEED=1 Scripts/build-app.sh
 #
-# 签名身份：优先用环境变量 CODESIGN_IDENTITY；否则用钥匙串里第一个
-# 可用的 codesigning 身份；都没有则退化为 ad-hoc（-）。
+# 签名身份：优先用环境变量 CODESIGN_IDENTITY；其次读取本地签名配置。
+# 未配置时仅生成临时签名的测试包。
 # **自动更新要求新旧版本用同一张证书**：Sparkle 会比对新包和旧包的
 # designated requirement。ad-hoc 的 cdhash 每次构建都变，更新会被拒，
 # TCC 授权也会失效。正式发布必须显式传 CODESIGN_IDENTITY。
@@ -117,25 +117,18 @@ PLIST
 
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# 身份**写死成 SHA-1**，不再"挑第一个未吊销的 codesigning 身份"。
-#
-# 2026-12-10 起钥匙串里有两张自签证书（`Hiauhong Local Code Signing` 与旧的
-# `MidPaste Local Code Signing`），自动挑选开始变成掷骰子；而换一次证书 =
-# 所有用户的 TCC 授权重新来过 + Sparkle 更新链断掉。换身份是**迁移**，不是日常操作，
-# 改这里之前先读 `~/projects/private/vibe-toolkit/guides/signing.md`。
-#
-# 用哈希而不是证书名：security 会把已吊销的身份一并列出（CSSMERR_TP_CERT_REVOKED），
-# 同名证书也可能同时存在多张（按名字指定会被 codesign 以歧义拒绝）。
-DEFAULT_IDENTITY="F83E5D34E2C4D26C5737148CAAF5F60A904347B3"
+# 私有构建默认读取固定身份，独立构建可用 CODESIGN_IDENTITY 指定本地证书。
+DEFAULT_IDENTITY=""
+identity_file="$ROOT/Scripts/signing-identity.txt"
+if [[ -f "$identity_file" ]]; then
+  DEFAULT_IDENTITY="$(cat "$identity_file")"
+fi
 IDENTITY="${CODESIGN_IDENTITY:-$DEFAULT_IDENTITY}"
 IDENTITY_LABEL=""
-if [ "$IDENTITY" = "$DEFAULT_IDENTITY" ]; then
-  IDENTITY_LABEL="Hiauhong Local Code Signing"
-fi
 if [ -n "$IDENTITY" ] && [ "$IDENTITY" != "-" ] \
    && ! security find-identity -v -p codesigning 2>/dev/null | grep -qi "$IDENTITY"; then
   echo "⚠️  钥匙串里找不到签名身份 $IDENTITY" >&2
-  echo "    退回 ad-hoc：每次重新构建都会让 TCC 授权失效（见 guides/signing.md）" >&2
+  echo "    退回 ad-hoc：每次重新构建都会让 TCC 授权失效" >&2
   IDENTITY="-"
   IDENTITY_LABEL="ad-hoc"
 fi
