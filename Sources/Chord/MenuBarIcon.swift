@@ -1,39 +1,39 @@
 import AppKit
 import CoreText
 
-/// 菜单栏图标：`⌘` + 上标 `n`，渲成模板图交给系统上色。
+/// 菜单栏图标：`⌘` + 上标 `x`，渲成模板图交给系统上色。
 ///
-/// 为什么不用 `⌘ⁿ` 这一串文字：字体里的 `ⁿ` 顶端只到 `⌘` 的顶端，看上去是平头。
-/// 这里把 `n` 单独画、按 `⌘` 墨迹高度的 8% 抬起来，`n` 顶高出 `⌘` —— 和 app 图标同一个写法。
+/// 为什么不用 `⌘x` 这一串文字：`x` 会和 `⌘` 齐平，看上去不像上标。
+/// 这里把 `x` 单独画、按 `⌘` 墨迹高度的 8% 抬起来，`x` 顶高出 `⌘` —— 和 app 图标同一个写法。
 /// 两段文字拼在同一张图里；系统只认 alpha，颜色与高亮仍归按钮自己管。
 enum MenuBarIcon {
     /// `⌘` 字号。量过：16pt 夹在一排 18~20pt 的第三方图标里刚好（见开发笔记）。
     static let commandSize: CGFloat = 16
-    /// `n` 相对 `⌘` 的字号。
+    /// 上标 `x` 相对 `⌘` 的字号。
     static let superscriptScale: CGFloat = 0.62
-    /// `n` 顶高出 `⌘` 顶多少（按 `⌘` 的墨迹高度算）。
+    /// `x` 顶高出 `⌘` 顶多少（按 `⌘` 的墨迹高度算）。
     static let superscriptRise: CGFloat = 0.08
-    /// `n` 排在 `⌘` 的 advance 之后，再留这一点缝。
+    /// `x` 排在 `⌘` 的 advance 之后，再留这一点缝。
     static let gap: CGFloat = 0.02
-    /// 画布沿用旧图（`⌘ⁿ` 一行文字的排版盒）的 21×21：
+    /// 画布沿用旧图（`⌘x` 一行文字的排版盒）的 21×21：
     /// 菜单栏占位和 `⚠️` 角标的位置都按它算，别跟着字形变。
     static let canvasSize = NSSize(width: 21, height: 21)
 
     /// 已授权时的图标。未授权由 `StatusWarningOverlay` 另叠角标。
     static func template() -> NSImage {
         let commandFont = NSFont.systemFont(ofSize: commandSize)
-        let nFont = NSFont.systemFont(ofSize: commandSize * superscriptScale)
+        let supFont = NSFont.systemFont(ofSize: commandSize * superscriptScale)
         let command = ink("⌘", font: commandFont)
-        let n = ink("n", font: nFont)
+        let sup = ink("x", font: supFont)
 
-        let nX = command.advance + commandSize * gap
+        let supX = command.advance + commandSize * gap
         let rise = command.rect.height * superscriptRise
-        let nBaseline = command.rect.maxY + rise - n.rect.height
+        let supBaseline = command.rect.maxY + rise - sup.rect.height
 
         // 整个字形块在画布里横向居中；纵向让 `⌘` 的墨迹中心落在画布中线 ——
-        // `n` 抬高会把包围盒往上撑，不按 `⌘` 对齐的话图标会整体下沉。
+        // `x` 抬高会把包围盒往上撑，不按 `⌘` 对齐的话图标会整体下沉。
         let left = command.rect.minX
-        let right = nX + n.rect.maxX
+        let right = supX + sup.rect.maxX
         let x0 = (canvasSize.width - (right - left)) / 2 - left
         let baseline = canvasSize.height / 2 - command.rect.midY
 
@@ -41,7 +41,7 @@ enum MenuBarIcon {
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.setFillColor(NSColor.black.cgColor)
             draw("⌘", font: commandFont, x: x0, baseline: baseline, in: context)
-            draw("n", font: nFont, x: x0 + nX, baseline: baseline + nBaseline, in: context)
+            draw("x", font: supFont, x: x0 + supX, baseline: baseline + supBaseline, in: context)
             return true
         }
         image.isTemplate = true
@@ -49,7 +49,7 @@ enum MenuBarIcon {
     }
 
     /// 一行文字的墨迹框与 advance。用墨迹而不是排版盒：
-    /// `n` 的抬升量按 `⌘` 的墨迹高度算，不掺行高。
+    /// `x` 的抬升量按 `⌘` 的墨迹高度算，不掺行高。
     private static func ink(_ text: String, font: NSFont) -> (rect: CGRect, advance: CGFloat) {
         let line = CTLineCreateWithAttributedString(
             NSAttributedString(string: text, attributes: [.font: font]))
