@@ -96,14 +96,14 @@ CHORD_VERSION="$VERSION" Scripts/build-app.sh release
 APP="$ROOT/build/Chord.app"
 GOT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")"
 [ "$GOT_VERSION" = "$VERSION" ] || {
-  echo "CFBundleVersion=$GOT_VERSION，与发布版本 $VERSION 不一致" >&2
+  echo "CFBundleVersion=${GOT_VERSION}，与发布版本 ${VERSION} 不一致" >&2
   exit 1
 }
 FEED_URL="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$APP/Contents/Info.plist")"
 EXPECTED_FEED="https://github.com/$REPO/releases/latest/download/appcast.xml"
 [ "$FEED_URL" = "$EXPECTED_FEED" ] || {
   echo "SUFeedURL 不对：$FEED_URL" >&2
-  echo "正式包的更新源必须是 $EXPECTED_FEED（不要带 CHORD_FEED_URL 构建）" >&2
+  echo "正式包的更新源必须是 ${EXPECTED_FEED}（不要带 CHORD_FEED_URL 构建）" >&2
   exit 1
 }
 echo "    更新源：$FEED_URL"
@@ -116,7 +116,7 @@ codesign --verify --deep --strict "$APP" || {
 REQ="$(codesign -d -r- "$APP" 2>/dev/null | sed -n 's/^designated => //p')"
 case "$REQ" in
   *cdhash*)
-    echo "签名仍是 ad-hoc（$REQ），Sparkle 无法验证更新。设置 CODESIGN_IDENTITY 后重试。" >&2
+    echo "签名仍是 ad-hoc（${REQ}），Sparkle 无法验证更新。设置 CODESIGN_IDENTITY 后重试。" >&2
     exit 1 ;;
   "") echo "读不到 designated requirement" >&2; exit 1 ;;
 esac
@@ -190,27 +190,53 @@ else
     --title "Chord $TAG" --notes "Chord $TAG" "${ASSETS[@]}"
 fi
 
+# 私有仓也留一个 tag，方便以后按版本回看源码（公开仓由 pubmirror 打 tag）。
+# 放在线上校验**之前**：Release 已经发出去了，后面的校验无论结果如何都不该
+# 让本地少一个 tag。
+if ! git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+  git -C "$ROOT" tag "$TAG"
+  git -C "$ROOT" push origin "$TAG"
+fi
+
 echo "==> 校验线上 appcast"
+# latest/download 在 GitHub 的 CDN 上会缓存几秒到几分钟，刚发完时可能还指着上一版
+# （实测 v0.1.2 发布后约两分钟才切过来）。分两步验：
+#   ① 这个 tag 自己的 appcast —— 一定是最新的，读不到才算失败；
+#   ② 带 cache-buster 的 latest —— 验证 GitHub 的 latest 确实指向这一版。
+# latest 的裸 URL 可能还会被 GitHub CDN 缓存几分钟（Sparkle 客户端要等缓存过期
+# 才会看到新版），这不是发布失败，所以不再拿它当失败判据——旧版脚本就会在这里
+# 退出，连私有 tag 都没来得及打。
+VERSIONED_FEED="https://github.com/$REPO/releases/download/$TAG/appcast.xml"
 VERIFIED=0
 for _ in $(seq 1 10); do
-  if curl -fsSL "https://github.com/$REPO/releases/latest/download/appcast.xml" 2>/dev/null \
-       | grep -q "<sparkle:version>$VERSION</sparkle:version>"; then
-    echo "    线上 appcast 已是 $VERSION"
+  if curl -fsSL "$VERSIONED_FEED" 2>/dev/null \
+       | grep -q "<sparkle:version>${VERSION}</sparkle:version>"; then
+    echo "    $TAG 的 appcast 已是 ${VERSION}"
     VERIFIED=1
     break
   fi
   sleep 2
 done
 [ "$VERIFIED" = 1 ] || {
-  echo "⚠️ Release 已创建，但 latest 的 appcast.xml 暂时读不到 $VERSION；稍后手动确认：" >&2
-  echo "   https://github.com/$REPO/releases/latest/download/appcast.xml" >&2
+  echo "⚠️ Release 已创建，但读不到 $TAG 的 appcast：$VERSIONED_FEED" >&2
   exit 1
 }
 
-# 私有仓也留一个 tag，方便以后按版本回看源码（公开仓由 pubmirror 打 tag）。
-if ! git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-  git -C "$ROOT" tag "$TAG"
-  git -C "$ROOT" push origin "$TAG"
+LATEST_FEED="https://github.com/$REPO/releases/latest/download/appcast.xml"
+LATEST_OK=0
+for _ in $(seq 1 15); do
+  if curl -fsSL "${LATEST_FEED}?chord=${VERSION}&t=$(date +%s)" 2>/dev/null \
+       | grep -q "<sparkle:version>${VERSION}</sparkle:version>"; then
+    LATEST_OK=1
+    break
+  fi
+  sleep 2
+done
+if [ "$LATEST_OK" = 1 ]; then
+  echo "    latest 的 appcast 已指向 ${VERSION}"
+else
+  echo "⚠️ latest 的 appcast 暂时还指向旧版（GitHub CDN 缓存），通常几分钟内自动生效：" >&2
+  echo "   $LATEST_FEED" >&2
 fi
 
 echo "==> 完成：https://github.com/$REPO/releases/tag/$TAG"
