@@ -116,6 +116,19 @@ struct GroupConfig: Codable, Identifiable, Equatable {
 
     /// 例如 "⌘4" / "⌃⌥K"。
     var shortcutLabel: String { KeyLabel.describe(keyCode: keyCode, modifiers: modifierFlags) }
+
+    /// 在组列表里找「这一下按键绑定的组」，空闲时进入组和切换中换组共用。
+    ///
+    /// 判据与录制、写入一致：必须带一个真修饰键，且修饰键**完全相等**（规范化后）。
+    /// `⌘1` 不会因为多按住一个 `⇧` 就匹配上——否则按住 Shift 打字时会莫名触发切换。
+    static func matching(_ groups: [GroupConfig],
+                         keyCode: UInt16,
+                         flags: NSEvent.ModifierFlags) -> GroupConfig? {
+        let normalized = Self.normalized(flags)
+        return groups.first {
+            $0.hasRequiredModifier && $0.keyCode == keyCode && $0.modifiers == normalized.rawValue
+        }
+    }
 }
 
 /// 落盘的顶层结构。带 schemaVersion：以后改结构时有迁移的抓手。

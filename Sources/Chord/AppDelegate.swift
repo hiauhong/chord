@@ -451,16 +451,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func matchingGroup(for event: HotkeyTap.KeyEvent) -> GroupConfig? {
-        let keyCode = UInt16(truncatingIfNeeded: event.keycode)
-        let flags = GroupConfig.normalized(event.nsFlags)
-        return ConfigStore.shared.groups.first {
-            $0.hasRequiredModifier && $0.keyCode == keyCode && $0.modifiers == flags.rawValue
-        }
+        GroupConfig.matching(ConfigStore.shared.groups,
+                             keyCode: UInt16(truncatingIfNeeded: event.keycode),
+                             flags: event.nsFlags)
     }
 
     // MARK: 切换
 
-    private func enterGroup(_ group: GroupConfig) {
+    /// `switchingFrom` 只在「按住修饰键换组」时传：日志里要说清是从哪一组换过来的，
+    /// 否则热键路径的日志会把一次纠错看成两次独立的进入。
+    private func enterGroup(_ group: GroupConfig, switchingFrom previous: String? = nil) {
         // 埋点：这一段**跑在 CGEventTap 回调里**，单 app 组还会在这里同步做一次 AX 枚举。
         // 它有多长，就代表热键被阻塞了多久——所以每次进组都记下来，别靠感觉。
         let startedAt = DispatchTime.now().uptimeNanoseconds
@@ -482,7 +482,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 stages.axList, stages.cacheAlive, stages.desktopMap,
                 stages.perWindow, stages.placeholders, stages.sort)
         }
-        AppStatus.log("进入组 \(group.shortcutLabel) apps=\(state.apps.count) "
+        AppStatus.log((previous.map { "换组 \($0) → \(group.shortcutLabel)" }
+                       ?? "进入组 \(group.shortcutLabel)")
+                      + " apps=\(state.apps.count) "
                       + "层=\(state.layer == .windows ? "windows" : "apps") "
                       + "窗口=\(state.windows.count) 高亮=\(state.layerIndex + 1)/\(state.layerCount) "
                       + detail)
@@ -581,31 +583,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     ///
     /// 不变量：**循环键自身的抬起不提交**；提交只发生在和弦被打破时
     /// （任一修饰键抬起）。这条同时覆盖"先按组键再按修饰键"和"两键同时松开"。
+    ///
+    /// 按键语义全部由 `SwitchRouting` 决定（纯函数，`--switch-test` 覆盖），
+    /// 这里只执行副作用。
     private func routeWhileSwitching(_ event: HotkeyTap.KeyEvent) -> Bool {
-        // 修饰键状态变化 —— 和弦破了就提交。
-        // 不吞这个事件：修饰键的真实状态该让系统知道。
-        if event.type == .flagsChanged {
-            if !event.nsFlags.isSuperset(of: activeModifiers) { commitSwitching() }
+        let decision = SwitchRouting.decide(event: event,
+                                            activeModifiers: activeModifiers,
+                                            activeKeyCode: activeKeyCode,
+                                            groups: ConfigStore.shared.groups)
+        switch decision {
+        case .pass:
             return false
-        }
-
-        // 兜底：tap 被禁用过导致漏掉 flagsChanged 时，靠按键事件里的修饰键状态纠正。
-        if event.type == .keyDown, !event.nsFlags.isSuperset(of: activeModifiers) {
+        case .commitAndPass:
             commitSwitching()
             return false
-        }
-
-        guard event.type == .keyDown, !event.isRepeat else {
-            // 抬起循环键不提交，但要吞掉，免得前台 app 收到一个孤立的 keyUp。
-            return event.type == .keyUp && UInt16(truncatingIfNeeded: event.keycode) == activeKeyCode
-        }
-
-        switch event.keycode {
-        case 53:                                    // Esc
+        case .swallow:
+            return true
+        case .cancel:
             AppStatus.log("Esc 取消切换")
             cancelSwitching()
             return true
-        case 125:                                   // ↓ 下钻到窗口层
+        case .drillDown:
             let startedAt = DispatchTime.now().uptimeNanoseconds
             if switcher.drillDown() != nil {
                 showHUDNow()
@@ -613,22 +611,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               + "耗时=\(Self.milliseconds(since: startedAt))ms")
             }
             return true
-        case 126:                                   // ↑ 回 app 层
+        case .drillUp:
             if switcher.drillUp() != nil { showHUDNow() }
             return true
-        default:
-            break
-        }
-
-        // 再按一次组键 = 在当前层前进
-        if UInt16(truncatingIfNeeded: event.keycode) == activeKeyCode,
-           GroupConfig.normalized(event.nsFlags) == activeModifiers {
+        case .advance:
             switcher.advance()
             showHUDNow()
             return true
+        case .switchGroup(let group):
+            switchToGroup(group)
+            return true
         }
+    }
 
-        return false                                 // 别的键放行
+    /// 按住修饰键时改按了另一组的键：丢掉当前环，按「全新进入」处理。
+    ///
+    /// 空组没有可去的地方，和空闲时按它一样只响一声，并**保留当前环**——
+    /// 换组途中再因为一个空组把整次切换弄没，比不换更糟。
+    private func switchToGroup(_ group: GroupConfig) {
+        guard !group.apps.isEmpty else {
+            NSSound.beep()
+            AppStatus.log("换组 \(group.shortcutLabel) 是空组，保持当前组")
+            return
+        }
+        let previous = switcher.state?.shortcut
+        enterGroup(group, switchingFrom: previous)
+        // 已经是这次选择的第二下按键了，反馈不能再等 150ms。
+        showHUDNow()
     }
 }
 

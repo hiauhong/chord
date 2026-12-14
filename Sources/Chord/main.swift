@@ -11,6 +11,7 @@ import Cocoa
 //   --normalize-config → 读进来再写回去（旧格式迁移 + 验证写回规范化）
 //   --ui-metrics    → 不显示地实例化配置窗，量出布局要求的尺寸
 //   --state-test    → 状态机自测（前进/回卷/下钻/提交），不需要任何权限
+//   --switch-test   → 切换期按键语义自测（换组/前进/提交/取消），不需要任何权限
 //   --property-test → 属性测试（定种子；编解码/配置/状态机/窗口排序的不变量），不需要任何权限
 //   --drag-test     → 拖动排序自测（落点下标 / 组内顺序 / 跨组移动）
 //   --drag-mouse-test → 拖动**起手**自测（合成鼠标事件；会短暂激活本进程抢一次焦点）
@@ -48,6 +49,9 @@ if arguments.contains("--ui-metrics") {
 }
 if arguments.contains("--state-test") {
     runStateTestAndExit()
+}
+if arguments.contains("--switch-test") {
+    runSwitchTestAndExit()
 }
 if arguments.contains("--property-test") {
     runPropertyTestAndExit()
